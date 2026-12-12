@@ -1,0 +1,1518 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sunstone — The Solstice Maze</title>
+<style>
+  html,body{margin:0;padding:0;background:#2a1030;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center;
+       background:radial-gradient(120% 120% at 50% 30%,#571f3d 0%,#38143a 55%,#200a2b 100%)}
+  canvas{display:block;width:min(100vw,177.78vh);height:min(56.25vw,100vh);
+         box-shadow:0 18px 70px rgba(0,0,0,.65);cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1280" height="720"></canvas>
+<script>
+'use strict';
+/* ============================================================
+   SUNSTONE — THE SOLSTICE MAZE
+   A warm terracotta-and-gold temple labyrinth. You are Inti, a
+   little sun-priest in a gold sun-mask and red cloak, crossing
+   four courts of a sun temple at solstice noon. Gather every
+   sun shard in a court to wake its sun gate, tread on sun
+   switches to rotate the great stone gates, dodge the guardian
+   statues (they shove you and steal your time; the eclipse
+   meter is the only clock that can send you back), and choose
+   a glyph blessing between courts. After the Zenith, the
+   endless Eclipse mode begins. Everything is drawn and sounded
+   procedurally: no images, no fonts, no network.
+   ============================================================ */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1280,H=720, TAU=Math.PI*2;
+const clamp=(v,a,b)=>v<a?a:v>b?b:v, lerp=(a,b,t)=>a+(b-a)*t;
+const key2=(x,y)=>x+','+y;
+function hashStr(s){let h=2166136261;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619);}return h>>>0;}
+function rngFrom(seed){let a=seed>>>0||1;return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function tileHash(x,y,s){let h=(x*374761393+y*668265263+s*974634211)|0;h=Math.imul(h^h>>>13,1274126177);return((h^h>>>16)>>>0)/4294967296;}
+const fmtTime=s=>{s=Math.max(0,Math.floor(s));return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');};
+
+const params=new URLSearchParams(location.search);
+const today=new Date();
+const dailySeed='solstice-'+today.getFullYear()+'-'+(today.getMonth()+1)+'-'+today.getDate();
+const seedStr=params.get('seed')||dailySeed;
+const shotMode=params.get('shot')||'';
+
+/* The four courts. Shard counts sum to 27. */
+const COURTS=[
+  {name:'Court I',  sub:'The First Light', gw:19,gh:13,shards:5,guardians:1,gates:1,locks:0},
+  {name:'Court II', sub:'The Agave Steps', gw:23,gh:15,shards:6,guardians:2,gates:2,locks:1},
+  {name:'Court III',sub:'The Banner Court',gw:25,gh:17,shards:7,guardians:3,gates:2,locks:1},
+  {name:'Court IV', sub:'The Zenith',      gw:29,gh:19,shards:9,guardians:4,gates:3,locks:2},
+];
+const TOTAL_SHARDS=COURTS.reduce((a,c)=>a+c.shards,0); /* 27 */
+
+/* Six glyph blessings; you pick one of three between courts. */
+const GLYPHS=[
+  {id:'sandals',name:'Swift Sandals', icon:'sandals',col:'#ffb03a',
+   desc:'Your feet remember the wind. Move 22% faster in every court.'},
+  {id:'sight',  name:'Sun Sight',     icon:'eye',    col:'#2fd4c4',
+   desc:'The tablet inks wider around you, and guardians gleam on the map.'},
+  {id:'skin',   name:'Stone Skin',    icon:'shield', col:'#e8dcc0',
+   desc:'Guardian shoves fill the eclipse meter only half as much.'},
+  {id:'magnet', name:'Shard Magnet',  icon:'magnet', col:'#ffd94d',
+   desc:'Sun shards leap to your hand from twice as far away.'},
+  {id:'key',    name:'Brass Key Charm',icon:'key',   col:'#f2a541',
+   desc:'Begin every court already carrying a brass key.'},
+  {id:'dawn',   name:'Second Dawn',   icon:'dawn',   col:'#ff7a59',
+   desc:'Once per court, a full eclipse fades to half instead of restarting you.'},
+];
+const glyphById=id=>GLYPHS.find(g=>g.id===id);
+
+/* Five kinds of guardian statue. */
+const GUARDIAN_KINDS=[
+  {kind:'condor', name:'Condor',  col:'#7a4fd0',accent:'#ffd94d',speed:1.55},
+  {kind:'jaguar', name:'Jaguar',  col:'#e07b2a',accent:'#38143a',speed:1.85},
+  {kind:'serpent',name:'Serpent', col:'#1fae9b',accent:'#ffd94d',speed:1.35},
+  {kind:'owl',    name:'Owl',     col:'#8a5a3b',accent:'#2fd4c4',speed:1.45},
+  {kind:'scorpion',name:'Scorpion',col:'#c93b4e',accent:'#ffb03a',speed:1.25},
+];
+
+/* Palette: saturated terracotta, gold, turquoise, deep plum. */
+const PAL={
+  plum:'#38143a',plumDeep:'#240b2e',terra:'#c6532e',terraHi:'#e0703f',terraLo:'#9c3d22',
+  sand:'#e8b06a',sandHi:'#f4cd8d',cream:'#f7e3bd',gold:'#ffb03a',goldHi:'#ffd94d',
+  turq:'#17b8a6',turqHi:'#2fd4c4',red:'#c1272d',redHi:'#e8452f',ink:'#2b1030',
+};
+
+/* ---------- procedural audio (off until first interaction) ---------- */
+const AudioSys={ctx:null,on:false,master:null,ambientTimer:0,
+  init(){ if(this.ctx)return; try{
+      this.ctx=new (window.AudioContext||window.webkitAudioContext)();
+      this.master=this.ctx.createGain(); this.master.gain.value=0.5;
+      this.master.connect(this.ctx.destination); this.on=true;
+    }catch(e){ this.ctx=null; } },
+  tone(freq,dur,type,vol,slideTo){ if(!this.ctx||!this.on)return;
+    const t=this.ctx.currentTime,o=this.ctx.createOscillator(),g=this.ctx.createGain();
+    o.type=type||'sine'; o.frequency.setValueAtTime(freq,t);
+    if(slideTo)o.frequency.exponentialRampToValueAtTime(slideTo,t+dur);
+    g.gain.setValueAtTime(vol||0.15,t); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t+dur+0.02); },
+  noise(dur,vol,fc){ if(!this.ctx||!this.on)return;
+    const n=Math.floor(this.ctx.sampleRate*dur),buf=this.ctx.createBuffer(1,n,this.ctx.sampleRate),
+          d=buf.getChannelData(0);
+    for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*(1-i/n);
+    const src=this.ctx.createBufferSource(); src.buffer=buf;
+    const f=this.ctx.createBiquadFilter(); f.type='lowpass'; f.frequency.value=fc||800;
+    const g=this.ctx.createGain(); g.gain.value=vol||0.2;
+    src.connect(f); f.connect(g); g.connect(this.master); src.start(); },
+  shard(){ this.tone(1318,0.35,'sine',0.16); this.tone(1975,0.5,'sine',0.10); },
+  key(){ this.tone(880,0.18,'triangle',0.16); this.tone(1320,0.3,'triangle',0.14); },
+  gate(){ this.noise(0.7,0.25,300); this.tone(82,0.7,'sine',0.22,55); },
+  unlock(){ this.tone(523,0.15,'square',0.07); this.tone(784,0.35,'square',0.07); },
+  thud(){ this.noise(0.25,0.3,220); this.tone(65,0.35,'sine',0.3,40); },
+  blessing(){ [523,659,784,1046].forEach((f,i)=>setTimeout(()=>this.tone(f,0.6,'triangle',0.14),i*110)); },
+  win(){ [392,523,659,784,1046,1318].forEach((f,i)=>setTimeout(()=>this.tone(f,0.8,'triangle',0.15),i*140)); },
+  step(){ this.noise(0.05,0.03,900); },
+  ambient(dt){ if(!this.ctx||!this.on)return; this.ambientTimer-=dt;
+    if(this.ambientTimer<=0){ this.ambientTimer=2.6+Math.random()*2.4;
+      const scale=[261.6,293.7,329.6,392,440,523.3];
+      this.tone(scale[Math.floor(Math.random()*scale.length)],1.8,'sine',0.035); } },
+};
+
+/* ---------- maze generation (seeded, per court) ---------- */
+function genMaze(gw,gh,rng){
+  const g=[]; for(let y=0;y<gh;y++){g.push(new Array(gw).fill(1));}
+  const stack=[[1,1]]; g[1][1]=0;
+  const dirs=[[2,0],[-2,0],[0,2],[0,-2]];
+  while(stack.length){
+    const [cx,cy]=stack[stack.length-1];
+    const opts=dirs.filter(([dx,dy])=>{const nx=cx+dx,ny=cy+dy;
+      return nx>0&&ny>0&&nx<gw-1&&ny<gh-1&&g[ny][nx]===1;});
+    if(!opts.length){stack.pop();continue;}
+    const [dx,dy]=opts[Math.floor(rng()*opts.length)];
+    g[cy+dy/2][cx+dx/2]=0; g[cy+dy][cx+dx]=0; stack.push([cx+dx,cy+dy]);
+  }
+  /* knock extra holes so courts loop: guardians and closed gates
+     then reroute you instead of trapping you. */
+  let holes=Math.floor(gw*gh/26);
+  for(let i=0;i<holes*6&&holes>0;i++){
+    const x=1+Math.floor(rng()*(gw-2)), y=1+Math.floor(rng()*(gh-2));
+    if(g[y][x]!==1)continue;
+    const horiz=g[y][x-1]===0&&g[y][x+1]===0, vert=g[y-1][x]===0&&g[y+1][x]===0;
+    if(horiz!==vert){g[y][x]=0;holes--;}
+  }
+  return g;
+}
+function bfsDist(grid,gw,gh,sx,sy,pass){
+  const dist=new Map(), q=[[sx,sy]]; dist.set(key2(sx,sy),0);
+  while(q.length){ const [x,y]=q.shift(), d=dist.get(key2(x,y));
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=x+dx,ny=y+dy,k=key2(nx,ny);
+      if(nx<0||ny<0||nx>=gw||ny>=gh||dist.has(k)||!pass(nx,ny))continue;
+      dist.set(k,d+1); q.push([nx,ny]); } }
+  return dist;
+}
+function bfsPath(grid,gw,gh,sx,sy,tx,ty,pass){
+  if(sx===tx&&sy===ty)return[];
+  const prev=new Map(), q=[[sx,sy]]; prev.set(key2(sx,sy),null);
+  while(q.length){ const [x,y]=q.shift();
+    if(x===tx&&y===ty)break;
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=x+dx,ny=y+dy,k=key2(nx,ny);
+      if(nx<0||ny<0||nx>=gw||ny>=gh||prev.has(k)||!pass(nx,ny))continue;
+      prev.set(k,[x,y]); q.push([nx,ny]); } }
+  if(!prev.has(key2(tx,ty)))return null;
+  const path=[]; let cur=[tx,ty];
+  while(cur&&!(cur[0]===sx&&cur[1]===sy)){path.push(cur);cur=prev.get(key2(cur[0],cur[1]));}
+  return path.reverse();
+}
+
+/* ---------- game state ---------- */
+const G={
+  screen:'title', /* title | play | glyphs | win */
+  paused:false, help:false, mapOpen:false,
+  courtIdx:0, eclipseMode:false, eclipseRound:0,
+  grid:[], gw:0, gh:0, tile:32, ox:0, oy:0,
+  player:{x:1.5,y:1.5,vx:0,vy:0,face:1,walk:0,path:[],pathTarget:null},
+  shards:[], keys:[], guardians:[], gates:new Map(), switches:[], locks:new Set(),
+  exit:{x:1,y:1}, startTile:{x:1,y:1},
+  explored:new Set(), trail:[],
+  courtShardsGot:0, shardsBefore:0, keysHeld:0,
+  glyphs:[], glyphChoices:[],
+  time:0, courtTime:0, steps:0, lastTile:'', eclipse:0, dawnUsed:false,
+  courtsCleared:0, totalSteps:0, hits:0,
+  particles:[], floaters:[], toast:'', toastT:0, shake:0, animT:0,
+  switchArmed:true, gateAnim:0, winStats:null, hoverCard:-1,
+};
+const hasGlyph=id=>G.glyphs.includes(id);
+function courtDef(){ const base=COURTS[Math.min(G.courtIdx,3)];
+  if(!G.eclipseMode)return base;
+  return {name:'Eclipse '+(G.eclipseRound+1),sub:'The Darkening Court',
+    gw:29,gh:19,shards:9,guardians:Math.min(6,4+G.eclipseRound),gates:3,locks:2}; }
+function totalShards(){ return G.eclipseMode?TOTAL_SHARDS:G.shardsBefore+G.courtShardsGot; }
+
+function passable(x,y,opts){
+  opts=opts||{};
+  if(x<0||y<0||x>=G.gw||y>=G.gh)return false;
+  const t=G.grid[y][x];
+  if(t===0)return true;
+  if(t===3){ const gt=G.gates.get(key2(x,y)); return !!(gt&&gt.open); }
+  if(t===2)return !!opts.withKey;
+  return false;
+}
+function solidAt(x,y){ /* for circle collision */
+  if(x<0||y<0||x>=G.gw||y>=G.gh)return true;
+  const t=G.grid[y][x];
+  if(t===0)return false;
+  if(t===3){ const gt=G.gates.get(key2(x,y)); return !(gt&&gt.open); }
+  return true; /* walls and locked gates */
+}
+
+function buildCourt(idx,keepRun){
+  const def=courtDef();
+  const rng=rngFrom(hashStr(seedStr+'|court'+idx+'|ecl'+(G.eclipseMode?G.eclipseRound:0)));
+  G.gw=def.gw; G.gh=def.gh;
+  G.grid=genMaze(def.gw,def.gh,rng);
+  G.gates=new Map(); G.switches=[]; G.locks=new Set();
+  G.shards=[]; G.keys=[]; G.guardians=[]; G.particles=[]; G.floaters=[];
+  G.explored=new Set(); G.trail=[];
+  G.courtShardsGot=0; G.courtTime=0; G.eclipse=0; G.dawnUsed=false;
+  G.keysHeld=hasGlyph('key')?1:0;
+  G.startTile={x:1,y:1};
+  const floors=[];
+  for(let y=1;y<def.gh-1;y++)for(let x=1;x<def.gw-1;x++)
+    if(G.grid[y][x]===0)floors.push([x,y]);
+  const openPass=(x,y)=>G.grid[y]&&G.grid[y][x]===0;
+  const dist0=bfsDist(G.grid,def.gw,def.gh,1,1,openPass);
+  /* exit: the farthest floor from the entrance */
+  let best=-1; G.exit={x:def.gw-2,y:def.gh-2};
+  for(const [x,y] of floors){ const d=dist0.get(key2(x,y))||0;
+    if(d>best){best=d;G.exit={x,y};} }
+  const taken=new Set([key2(1,1),key2(G.exit.x,G.exit.y)]);
+  const degree=(x,y)=>[[1,0],[-1,0],[0,1],[0,-1]].filter(([dx,dy])=>openPass(x+dx,y+dy)).length;
+  const shuffled=floors.slice();
+  for(let i=shuffled.length-1;i>0;i--){const j=Math.floor(rng()*(i+1));
+    [shuffled[i],shuffled[j]]=[shuffled[j],shuffled[i]];}
+  /* shards: prefer dead ends, spread apart */
+  const deadEnds=shuffled.filter(([x,y])=>degree(x,y)===1&&!taken.has(key2(x,y)));
+  const midFloors=shuffled.filter(([x,y])=>!taken.has(key2(x,y))&&(dist0.get(key2(x,y))||0)>6);
+  const shardPool=deadEnds.concat(midFloors);
+  for(const [x,y] of shardPool){
+    if(G.shards.length>=def.shards)break;
+    if(G.shards.some(s=>Math.abs(s.x-x)+Math.abs(s.y-y)<4))continue;
+    G.shards.push({x,y,got:false,phase:rng()*TAU}); taken.add(key2(x,y));
+  }
+  for(const [x,y] of shuffled){ if(G.shards.length>=def.shards)break;
+    if(taken.has(key2(x,y)))continue;
+    G.shards.push({x,y,got:false,phase:rng()*TAU}); taken.add(key2(x,y)); }
+  /* locked gates: corridor tiles whose far side holds the exit,
+     with a brass key left on the entrance side. */
+  for(let li=0;li<def.locks;li++){
+    let placed=false;
+    for(const [x,y] of shuffled){
+      if(taken.has(key2(x,y))||degree(x,y)!==2)continue;
+      const d=dist0.get(key2(x,y))||0; if(d<8)continue;
+      G.grid[y][x]=2;
+      const reach=bfsDist(G.grid,def.gw,def.gh,1,1,openPass);
+      const exitCut=!reach.has(key2(G.exit.x,G.exit.y));
+      const shardCut=G.shards.some(s=>!s.got&&!reach.has(key2(s.x,s.y)));
+      if(exitCut&&!shardCut){
+        G.locks.add(key2(x,y)); taken.add(key2(x,y));
+        const keySpots=shuffled.filter(([kx,ky])=>!taken.has(key2(kx,ky))&&reach.has(key2(kx,ky))&&(dist0.get(key2(kx,ky))||0)>4);
+        if(keySpots.length){ const [kx,ky]=keySpots[0];
+          G.keys.push({x:kx,y:ky,got:false}); taken.add(key2(kx,ky)); placed=true; }
+        else { G.grid[y][x]=0; G.locks.delete(key2(x,y)); }
+      } else G.grid[y][x]=0;
+      if(placed)break;
+    }
+  }
+  /* rotating sun-gates: stone bars on corridor tiles, turned by
+     sun switches. They start open; tread a switch to rotate them
+     shut (or open again). Loops keep a closed gate from trapping. */
+  const reachNoKey=bfsDist(G.grid,def.gw,def.gh,1,1,openPass);
+  for(let gi=0;gi<def.gates;gi++){
+    for(const [x,y] of shuffled){
+      if(taken.has(key2(x,y))||degree(x,y)!==2)continue;
+      if(!reachNoKey.has(key2(x,y)))continue;
+      const d=dist0.get(key2(x,y))||0; if(d<7)continue;
+      if(G.switches.some(s=>Math.abs(s.x-x)+Math.abs(s.y-y)<5))continue;
+      G.grid[y][x]=3;
+      G.gates.set(key2(x,y),{x,y,id:gi,open:true,rot:0,rotFrom:0,rotT:1});
+      taken.add(key2(x,y));
+      /* its switch: a floor tile a few steps away */
+      const sw=shuffled.find(([sx,sy])=>!taken.has(key2(sx,sy))&&reachNoKey.has(key2(sx,sy))&&
+        Math.abs(sx-x)+Math.abs(sy-y)>=3&&Math.abs(sx-x)+Math.abs(sy-y)<=7);
+      if(sw){ G.switches.push({x:sw[0],y:sw[1],id:gi,cool:0}); taken.add(key2(sw[0],sw[1])); }
+      break;
+    }
+  }
+  /* guardians patrol from far floor tiles */
+  const gSpots=shuffled.filter(([x,y])=>!taken.has(key2(x,y))&&(dist0.get(key2(x,y))||0)>10);
+  for(let i=0;i<def.guardians&&i<gSpots.length;i++){
+    const [x,y]=gSpots[i*3%gSpots.length];
+    const kind=GUARDIAN_KINDS[(idx+i)%GUARDIAN_KINDS.length];
+    G.guardians.push({x:x+0.5,y:y+0.5,kind,path:[],wait:rng()*1.5,face:1,
+      phase:rng()*TAU,hitCool:0,rng:rngFrom(hashStr(seedStr+'g'+idx+'-'+i))});
+    taken.add(key2(x,y));
+  }
+  G.player.x=1.5; G.player.y=1.5; G.player.vx=0; G.player.vy=0;
+  G.player.path=[]; G.player.pathTarget=null;
+  G.lastTile=key2(1,1); G.switchArmed=true;
+  layoutCourt(); revealAround(1,1);
+  if(!keepRun){ /* fresh court banner */ }
+}
+function layoutCourt(){
+  const availW=1180, availH=560;
+  G.tile=Math.floor(Math.min(availW/G.gw,availH/G.gh));
+  G.ox=Math.round((W-G.tile*G.gw)/2);
+  G.oy=Math.round(78+(availH-G.tile*G.gh)/2);
+}
+function revealAround(tx,ty){
+  const r=hasGlyph('sight')?3:2;
+  for(let y=ty-r;y<=ty+r;y++)for(let x=tx-r;x<=tx+r;x++)
+    if(x>=0&&y>=0&&x<G.gw&&y<G.gh)G.explored.add(key2(x,y));
+}
+function newRun(){
+  G.courtIdx=0; G.eclipseMode=false; G.eclipseRound=0;
+  G.glyphs=[]; G.shardsBefore=0; G.time=0; G.steps=0; G.totalSteps=0;
+  G.courtsCleared=0; G.hits=0; G.paused=false; G.mapOpen=false; G.help=false;
+  buildCourt(0); G.screen='play';
+  toast(courtDef().name+' — '+courtDef().sub+': gather '+courtDef().shards+' sun shards');
+}
+function toast(msg){ G.toast=msg; G.toastT=3.4; }
+function burst(x,y,col,n,spd){
+  for(let i=0;i<(n||14);i++){ const a=Math.random()*TAU,s=(0.4+Math.random())*(spd||1.6);
+    G.particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-0.6,life:0.7+Math.random()*0.5,t:0,col,r:2+Math.random()*3}); }
+}
+function floater(x,y,text,col){ G.floaters.push({x,y,text,col:col||PAL.goldHi,t:0}); }
+
+/* ---------- input ---------- */
+const keysDown=new Set();
+addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k))e.preventDefault();
+  AudioSys.init();
+  if(G.screen==='title'&&(k==='enter'||k===' ')){newRun();return;}
+  if(G.screen==='glyphs'&&['1','2','3'].includes(k)){chooseGlyph(+k-1);return;}
+  if(G.screen==='win'&&(k==='enter'||k==='e')){startEclipse();return;}
+  if(k==='m'&&G.screen==='play'){G.mapOpen=!G.mapOpen;return;}
+  if(k==='p'||k==='escape'){ if(G.mapOpen)G.mapOpen=false; else if(G.help)G.help=false;
+    else if(G.screen==='play')G.paused=!G.paused; return; }
+  if(k==='h'){G.help=!G.help;return;}
+  keysDown.add(k);
+  if(['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright'].includes(k))
+    G.player.path=[];
+});
+addEventListener('keyup',e=>keysDown.delete(e.key.toLowerCase()));
+function canvasPos(e){ const r=cv.getBoundingClientRect();
+  return {x:(e.clientX-r.left)*W/r.width, y:(e.clientY-r.top)*H/r.height}; }
+let clickZones=[];
+cv.addEventListener('pointerdown',e=>{
+  AudioSys.init(); if(AudioSys.ctx&&AudioSys.ctx.state==='suspended')AudioSys.ctx.resume();
+  const p=canvasPos(e);
+  for(const z of clickZones){ if(p.x>=z.x&&p.x<=z.x+z.w&&p.y>=z.y&&p.y<=z.y+z.h){z.fn();return;} }
+  if(G.screen==='title'){newRun();return;}
+  if(G.screen!=='play'||G.paused||G.help)return;
+  if(G.mapOpen){G.mapOpen=false;return;}
+  const tx=Math.floor((p.x-G.ox)/G.tile), ty=Math.floor((p.y-G.oy)/G.tile);
+  if(tx<0||ty<0||tx>=G.gw||ty>=G.gh)return;
+  if(G.grid[ty][tx]===2&&G.keysHeld>0){ /* click a locked gate: walk to it */
+    const path=bfsPath(G.grid,G.gw,G.gh,Math.floor(G.player.x),Math.floor(G.player.y),tx,ty,
+      (x,y)=>passable(x,y,{withKey:true}));
+    if(path){G.player.path=path;G.player.pathTarget={x:tx,y:ty};}
+    return;
+  }
+  if(!passable(tx,ty))return;
+  const path=bfsPath(G.grid,G.gw,G.gh,Math.floor(G.player.x),Math.floor(G.player.y),tx,ty,
+    (x,y)=>passable(x,y,{withKey:G.keysHeld>0}));
+  if(path){ G.player.path=path; G.player.pathTarget={x:tx,y:ty};
+    burst(tx+0.5,ty+0.5,PAL.turqHi,6,0.8); }
+});
+cv.addEventListener('pointermove',e=>{
+  const p=canvasPos(e); G.hoverCard=-1;
+  if(G.screen==='glyphs'){ for(let i=0;i<3;i++){ const c=glyphCardRect(i);
+    if(p.x>=c.x&&p.x<=c.x+c.w&&p.y>=c.y&&p.y<=c.y+c.h)G.hoverCard=i; } }
+});
+
+/* ---------- court flow ---------- */
+function courtComplete(){
+  AudioSys.win(); burst(G.exit.x+0.5,G.exit.y+0.5,PAL.goldHi,60,2.6);
+  G.courtsCleared++; G.shardsBefore+=G.courtShardsGot;
+  if(!G.eclipseMode&&G.courtIdx>=3){
+    G.winStats={time:G.time,steps:G.totalSteps,shards:G.shardsBefore,hits:G.hits,
+      glyphs:G.glyphs.slice()};
+    G.screen='win'; return;
+  }
+  if(G.eclipseMode){ G.eclipseRound++; G.courtIdx=3;
+    buildCourt(3); toast('Eclipse '+(G.eclipseRound+1)+' — the dark deepens'); return; }
+  /* offer a glyph blessing: one of three not yet owned */
+  const pool=GLYPHS.filter(g=>!hasGlyph(g.id));
+  const rng=rngFrom(hashStr(seedStr+'|glyph'+G.courtIdx));
+  G.glyphChoices=[];
+  while(G.glyphChoices.length<Math.min(3,pool.length)){
+    const g=pool[Math.floor(rng()*pool.length)];
+    if(!G.glyphChoices.includes(g))G.glyphChoices.push(g);
+  }
+  G.screen='glyphs';
+}
+function chooseGlyph(i){
+  const g=G.glyphChoices[i]; if(!g)return;
+  G.glyphs.push(g.id); AudioSys.blessing();
+  G.courtIdx++; buildCourt(G.courtIdx); G.screen='play';
+  toast(g.name+' is yours — '+courtDef().name+': '+courtDef().sub);
+}
+function startEclipse(){
+  G.eclipseMode=true; G.eclipseRound=0; G.courtIdx=3;
+  buildCourt(3); G.screen='play';
+  toast('Eclipse mode — endless courts under a darkening sun');
+}
+function eclipseFull(){
+  if(hasGlyph('dawn')&&!G.dawnUsed){ G.dawnUsed=true; G.eclipse=50;
+    toast('Second Dawn! The eclipse fades to half.'); AudioSys.blessing(); return; }
+  const idx=G.courtIdx;
+  buildCourt(idx); G.screen='play';
+  toast('The eclipse swallows the court — you wake at its gate, glyphs kept.');
+  AudioSys.thud();
+}
+
+/* ---------- update ---------- */
+function moveCircle(p,dx,dy,r){
+  /* axis-separated circle vs solid tiles */
+  let nx=p.x+dx;
+  for(const ty of [Math.floor(p.y-r),Math.floor(p.y+r)])
+    for(const tx of [Math.floor(nx-r),Math.floor(nx+r)])
+      if(solidAt(tx,ty)){ nx=dx>0?Math.min(nx,tx-r-0.001):Math.max(nx,tx+1+r+0.001); }
+  p.x=nx;
+  let ny=p.y+dy;
+  for(const tx of [Math.floor(p.x-r),Math.floor(p.x+r)])
+    for(const ty of [Math.floor(ny-r),Math.floor(ny+r)])
+      if(solidAt(tx,ty)){ ny=dy>0?Math.min(ny,ty-r-0.001):Math.max(ny,ty+1+r+0.001); }
+  p.y=ny;
+}
+function update(dt){
+  G.animT+=dt;
+  if(G.toastT>0)G.toastT-=dt;
+  if(G.shake>0)G.shake=Math.max(0,G.shake-dt*3);
+  for(const p of G.particles){p.t+=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=2.2*dt;}
+  G.particles=G.particles.filter(p=>p.t<p.life);
+  for(const f of G.floaters){f.t+=dt;f.y-=dt*0.7;}
+  G.floaters=G.floaters.filter(f=>f.t<1.6);
+  for(const gt of G.gates.values()) if(gt.rotT<1)gt.rotT=Math.min(1,gt.rotT+dt*1.4);
+  if(G.screen!=='play'||G.paused||G.help||G.mapOpen)return;
+  G.time+=dt; G.courtTime+=dt;
+  AudioSys.ambient(dt);
+  /* eclipse creeps; guardians hurry it */
+  G.eclipse+=dt*(100/300)*(G.eclipseMode?1.6:1);
+  if(G.eclipse>=100){eclipseFull();return;}
+  const pl=G.player;
+  const speed=4.3*(hasGlyph('sandals')?1.22:1);
+  let mx=0,my=0;
+  if(keysDown.has('a')||keysDown.has('arrowleft'))mx-=1;
+  if(keysDown.has('d')||keysDown.has('arrowright'))mx+=1;
+  if(keysDown.has('w')||keysDown.has('arrowup'))my-=1;
+  if(keysDown.has('s')||keysDown.has('arrowdown'))my+=1;
+  if(mx||my){ const m=Math.hypot(mx,my); mx/=m; my/=m; pl.path=[]; }
+  else if(pl.path.length){
+    const [wx,wy]=pl.path[0], dx=wx+0.5-pl.x, dy=wy+0.5-pl.y, d=Math.hypot(dx,dy);
+    if(d<0.09){ pl.path.shift(); if(!pl.path.length)pl.pathTarget=null; }
+    else { mx=dx/d; my=dy/d; }
+  }
+  const ox=pl.x, oy=pl.y;
+  if(mx||my){ moveCircle(pl,mx*speed*dt,my*speed*dt,0.30);
+    pl.face=mx<-0.1?-1:mx>0.1?1:pl.face; pl.walk+=dt*11;
+    if(Math.random()<dt*7)AudioSys.step();
+  }
+  const ptx=Math.floor(pl.x), pty=Math.floor(pl.y), pk=key2(ptx,pty);
+  if(pk!==G.lastTile){ G.lastTile=pk; G.steps++; G.totalSteps++;
+    G.trail.push([ptx,pty]); if(G.trail.length>400)G.trail.shift();
+    revealAround(ptx,pty); }
+  /* sun switches rotate their gates */
+  const onSwitch=G.switches.find(s=>s.x===ptx&&s.y===pty);
+  if(onSwitch&&G.switchArmed){
+    G.switchArmed=false; AudioSys.gate(); G.shake=0.35;
+    for(const gt of G.gates.values()) if(gt.id===onSwitch.id){
+      gt.rotFrom=gt.open?0:Math.PI/2; gt.open=!gt.open; gt.rotT=0;
+      burst(gt.x+0.5,gt.y+0.5,PAL.gold,16,1.4);
+    }
+    const anyOpen=[...G.gates.values()].some(g=>g.id===onSwitch.id&&g.open);
+    toast('The sun-gates rotate '+(anyOpen?'open':'shut')+'!');
+    floater(pl.x,pl.y-0.6,'GATES '+(anyOpen?'OPEN':'SHUT'),PAL.turqHi);
+    /* reroute around the rotated gates, keep the clicked destination */
+    if(pl.pathTarget){
+      const rp=bfsPath(G.grid,G.gw,G.gh,ptx,pty,
+        pl.pathTarget.x,pl.pathTarget.y,(x,y)=>passable(x,y,{withKey:G.keysHeld>0}));
+      pl.path=rp||[];
+      if(!rp)toast('The rotated gates block that route — find another way.');
+    } else pl.path=[];
+  }
+  if(!onSwitch)G.switchArmed=true;
+  /* locked gates open with a brass key on touch */
+  for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+    const nx=ptx+dx,ny=pty+dy;
+    if(G.grid[ny]&&G.grid[ny][nx]===2&&G.keysHeld>0){
+      G.grid[ny][nx]=0; G.locks.delete(key2(nx,ny)); G.keysHeld--;
+      AudioSys.unlock(); burst(nx+0.5,ny+0.5,PAL.gold,20,1.6);
+      floater(nx+0.5,ny,'UNLOCKED',PAL.goldHi); toast('A brass key turns. The way is open.');
+    }
+  }
+  /* pickups */
+  const magnet=hasGlyph('magnet')?0.95:0.5;
+  for(const s of G.shards){ if(s.got)continue;
+    if(Math.hypot(s.x+0.5-pl.x,s.y+0.5-pl.y)<magnet){
+      s.got=true; G.courtShardsGot++; AudioSys.shard();
+      burst(s.x+0.5,s.y+0.5,PAL.goldHi,22,1.8);
+      floater(s.x+0.5,s.y,'+1 SHARD',PAL.goldHi);
+      const left=courtDef().shards-G.courtShardsGot;
+      toast(left>0?('Sun shard '+G.courtShardsGot+' of '+courtDef().shards+' — '+left+' to wake the gate')
+                  :'The sun gate wakes! Reach the great disc.');
+    } }
+  for(const k of G.keys){ if(k.got)continue;
+    if(Math.hypot(k.x+0.5-pl.x,k.y+0.5-pl.y)<0.55){
+      k.got=true; G.keysHeld++; AudioSys.key();
+      burst(k.x+0.5,k.y+0.5,PAL.gold,16,1.4);
+      floater(k.x+0.5,k.y,'+1 BRASS KEY',PAL.goldHi);
+    } }
+  /* guardians patrol; a touch shoves you and steals time */
+  for(const gd of G.guardians){
+    if(gd.hitCool>0)gd.hitCool-=dt;
+    if(gd.wait>0){gd.wait-=dt;}
+    else{
+      if(!gd.path.length){
+        const tx=1+Math.floor(gd.rng()*(G.gw-2)), ty=1+Math.floor(gd.rng()*(G.gh-2));
+        if(passable(tx,ty)){
+          const p=bfsPath(G.grid,G.gw,G.gh,Math.floor(gd.x),Math.floor(gd.y),tx,ty,
+            (x,y)=>passable(x,y));
+          if(p&&p.length)gd.path=p; else gd.wait=0.6;
+        } else gd.wait=0.3;
+      }
+      if(gd.path.length){
+        const [wx,wy]=gd.path[0], dx=wx+0.5-gd.x, dy=wy+0.5-gd.y, d=Math.hypot(dx,dy);
+        const gs=gd.kind.speed*(G.eclipseMode?1.25:1);
+        if(d<0.08){gd.path.shift(); if(!gd.path.length)gd.wait=0.8+gd.rng()*1.6;}
+        else{ gd.x+=dx/d*gs*dt; gd.y+=dy/d*gs*dt;
+          gd.face=dx<-0.05?-1:dx>0.05?1:gd.face; gd.phase+=dt*6; }
+      }
+    }
+    const pd=Math.hypot(gd.x-pl.x,gd.y-pl.y);
+    if(pd<0.62&&gd.hitCool<=0){
+      gd.hitCool=2.2; G.hits++; AudioSys.thud(); G.shake=0.7;
+      const gain=(hasGlyph('skin')?9:18);
+      G.eclipse=Math.min(100,G.eclipse+gain); G.time+=8;
+      const a=Math.atan2(pl.y-gd.y,pl.x-gd.x);
+      moveCircle(pl,Math.cos(a)*1.1,Math.sin(a)*1.1,0.30);
+      /* keep walking to the clicked destination after a shove */
+      if(pl.pathTarget){
+        const rp=bfsPath(G.grid,G.gw,G.gh,Math.floor(pl.x),Math.floor(pl.y),
+          pl.pathTarget.x,pl.pathTarget.y,(x,y)=>passable(x,y,{withKey:G.keysHeld>0}));
+        pl.path=rp||[];
+      } else pl.path=[];
+      floater(pl.x,pl.y-0.7,gd.kind.name+'! +8s',PAL.redHi);
+      burst(pl.x,pl.y,PAL.redHi,18,1.6);
+      toast('The '+gd.kind.name+' guardian shoves you back and steals 8 seconds!');
+      if(G.eclipse>=100){eclipseFull();return;}
+    }
+  }
+  /* exit */
+  if(ptx===G.exit.x&&pty===G.exit.y){
+    if(G.courtShardsGot>=courtDef().shards){ courtComplete(); return; }
+    if(G.toastT<=0)toast('The sun gate sleeps — '+(courtDef().shards-G.courtShardsGot)+' shards still missing.');
+  }
+}
+
+/* ---------- drawing helpers ---------- */
+function rr(x,y,w,h,r){ ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+function disc(x,y,r,col){ ctx.fillStyle=col; ctx.beginPath(); ctx.arc(x,y,r,0,TAU); ctx.fill(); }
+function ring(x,y,r,lw,col){ ctx.strokeStyle=col; ctx.lineWidth=lw;
+  ctx.beginPath(); ctx.arc(x,y,r,0,TAU); ctx.stroke(); }
+/* greca: the stepped spiral border of the sun temple */
+function grecaStrip(x,y,w,h,unit,col,bg){
+  ctx.fillStyle=bg; ctx.fillRect(x,y,w,h);
+  ctx.strokeStyle=col; ctx.lineWidth=Math.max(2,unit*0.16); ctx.lineCap='square';
+  const n=Math.floor(w/unit);
+  for(let i=0;i<n;i++){ const gx=x+i*unit, u=unit;
+    ctx.beginPath();
+    ctx.moveTo(gx+u*0.08,y+h*0.82);
+    ctx.lineTo(gx+u*0.08,y+h*0.18); ctx.lineTo(gx+u*0.82,y+h*0.18);
+    ctx.lineTo(gx+u*0.82,y+h*0.62); ctx.lineTo(gx+u*0.36,y+h*0.62);
+    ctx.lineTo(gx+u*0.36,y+h*0.4);  ctx.lineTo(gx+u*0.6,y+h*0.4);
+    ctx.stroke(); }
+}
+function sunDisc(x,y,r,rot,faceCol,rayCol){
+  ctx.save(); ctx.translate(x,y); ctx.rotate(rot||0);
+  ctx.fillStyle=rayCol;
+  for(let i=0;i<12;i++){ ctx.rotate(TAU/12);
+    ctx.beginPath(); ctx.moveTo(-r*0.16,-r*0.78); ctx.lineTo(0,-r*1.28);
+    ctx.lineTo(r*0.16,-r*0.78); ctx.closePath(); ctx.fill(); }
+  disc(0,0,r,faceCol); ring(0,0,r*0.8,r*0.1,rayCol);
+  ctx.restore();
+}
+function shardIcon(x,y,r,rot){
+  ctx.save(); ctx.translate(x,y); ctx.rotate(rot||0);
+  const grd=ctx.createLinearGradient(0,-r,0,r);
+  grd.addColorStop(0,'#fff3b0'); grd.addColorStop(0.5,PAL.goldHi); grd.addColorStop(1,'#e07b1f');
+  ctx.fillStyle=grd;
+  ctx.beginPath(); ctx.moveTo(0,-r); ctx.lineTo(r*0.62,-r*0.1); ctx.lineTo(r*0.3,r);
+  ctx.lineTo(-r*0.3,r); ctx.lineTo(-r*0.62,-r*0.1); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle='#8a4d12'; ctx.lineWidth=1.4; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0,-r); ctx.lineTo(0,r);
+  ctx.strokeStyle='rgba(255,255,255,.75)'; ctx.lineWidth=1.6; ctx.stroke();
+  ctx.restore();
+}
+function keyIcon(x,y,r){
+  ctx.save(); ctx.translate(x,y); ctx.rotate(-0.6);
+  ring(-r*0.45,0,r*0.42,r*0.22,PAL.gold);
+  ctx.fillStyle=PAL.gold; ctx.fillRect(-r*0.1,-r*0.11,r*1.15,r*0.22);
+  ctx.fillRect(r*0.62,r*0.05,r*0.2,r*0.42); ctx.fillRect(r*0.95,r*0.05,r*0.2,r*0.55);
+  ctx.restore();
+}
+function drawGlyphIcon(icon,x,y,r,col){
+  ctx.save(); ctx.translate(x,y); ctx.strokeStyle=col; ctx.fillStyle=col;
+  ctx.lineWidth=r*0.14; ctx.lineCap='round'; ctx.lineJoin='round';
+  if(icon==='sandals'){ for(const s of [-1,1]){ ctx.save(); ctx.translate(s*r*0.42,0);
+      ctx.beginPath(); ctx.ellipse(0,0,r*0.3,r*0.62,0,0,TAU); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-r*0.28,-r*0.2); ctx.lineTo(0,r*0.15); ctx.lineTo(r*0.28,-r*0.2); ctx.stroke();
+      ctx.restore(); } }
+  else if(icon==='eye'){ ctx.beginPath(); ctx.moveTo(-r,0);
+      ctx.quadraticCurveTo(0,-r*0.95,r,0); ctx.quadraticCurveTo(0,r*0.95,-r,0); ctx.stroke();
+      disc(0,0,r*0.34,col); disc(0,0,r*0.15,PAL.plumDeep); }
+  else if(icon==='shield'){ ctx.beginPath(); ctx.moveTo(0,-r);
+      ctx.lineTo(r*0.8,-r*0.55); ctx.lineTo(r*0.8,r*0.2);
+      ctx.quadraticCurveTo(r*0.8,r*0.8,0,r); ctx.quadraticCurveTo(-r*0.8,r*0.8,-r*0.8,r*0.2);
+      ctx.lineTo(-r*0.8,-r*0.55); ctx.closePath(); ctx.stroke();
+      sunDisc(0,-r*0.05,r*0.3,0,col,col); }
+  else if(icon==='magnet'){ ctx.beginPath(); ctx.arc(0,-r*0.1,r*0.72,Math.PI,0);
+      ctx.lineTo(r*0.72,r*0.75); ctx.lineTo(r*0.28,r*0.75); ctx.lineTo(r*0.28,-r*0.1);
+      ctx.arc(0,-r*0.1,r*0.28,0,Math.PI,true);
+      ctx.lineTo(-r*0.28,r*0.75); ctx.lineTo(-r*0.72,r*0.75); ctx.closePath(); ctx.fill();
+      shardIcon(0,r*0.45,r*0.3,0); }
+  else if(icon==='key'){ keyIcon(0,0,r*0.95); }
+  else if(icon==='dawn'){ ctx.beginPath(); ctx.arc(0,r*0.35,r*0.62,Math.PI,0); ctx.fill();
+      for(let i=0;i<5;i++){ const a=Math.PI+(i/4)*Math.PI;
+        ctx.beginPath(); ctx.moveTo(Math.cos(a)*r*0.78,r*0.35+Math.sin(a)*r*0.78);
+        ctx.lineTo(Math.cos(a)*r*1.02,r*0.35+Math.sin(a)*r*1.02); ctx.stroke(); }
+      ctx.beginPath(); ctx.moveTo(-r,r*0.62); ctx.lineTo(r,r*0.62); ctx.stroke(); }
+  ctx.restore();
+}
+
+/* ---------- world rendering ---------- */
+function tileXY(tx,ty){ return {x:G.ox+tx*G.tile, y:G.oy+ty*G.tile}; }
+function drawBackground(){
+  const grd=ctx.createLinearGradient(0,0,0,H);
+  if(G.eclipseMode){ grd.addColorStop(0,'#2b1440'); grd.addColorStop(1,'#170826'); }
+  else { grd.addColorStop(0,'#6d2440'); grd.addColorStop(0.55,'#4a1838'); grd.addColorStop(1,'#2c0f30'); }
+  ctx.fillStyle=grd; ctx.fillRect(0,0,W,H);
+  /* distant temple silhouettes + noon sun */
+  ctx.fillStyle='rgba(36,11,46,.55)';
+  for(const [bx,bw,bh] of [[30,150,90],[170,90,60],[1020,170,100],[900,90,58]]){
+    ctx.beginPath(); ctx.moveTo(bx,720); ctx.lineTo(bx+18,720-bh);
+    ctx.lineTo(bx+bw-18,720-bh); ctx.lineTo(bx+bw,720); ctx.closePath(); ctx.fill();
+    ctx.fillRect(bx+bw/2-16,720-bh-16,32,16); }
+  const sunGlow=ctx.createRadialGradient(640,60,10,640,60,340);
+  sunGlow.addColorStop(0,G.eclipseMode?'rgba(180,120,255,.35)':'rgba(255,190,70,.5)');
+  sunGlow.addColorStop(1,'rgba(255,190,70,0)');
+  ctx.fillStyle=sunGlow; ctx.fillRect(0,0,W,420);
+}
+function drawFloorTile(x,y,tx,ty,t,seen){
+  const h=tileHash(tx,ty,G.courtIdx*7+(G.eclipseMode?31:0));
+  const checker=(tx+ty)%2===0;
+  let base=G.eclipseMode?(checker?'#7a5a86':'#6d4f7c'):(checker?'#eebd7d':'#e3a860');
+  if(!seen)base=G.eclipseMode?'#4a3358':(checker?'#c98d54':'#bc7f49');
+  ctx.fillStyle=base; ctx.fillRect(x,y,t,t);
+  ctx.fillStyle=seen?'rgba(255,230,180,.16)':'rgba(255,230,180,.05)';
+  ctx.fillRect(x,y,t,Math.max(2,t*0.07));
+  ctx.strokeStyle='rgba(90,40,20,.45)'; ctx.lineWidth=1;
+  ctx.strokeRect(x+0.5,y+0.5,t-1,t-1);
+  if(h<0.16){ /* carved diamond */
+    ctx.strokeStyle=seen?'rgba(23,184,166,.55)':'rgba(23,184,166,.25)'; ctx.lineWidth=1.6;
+    ctx.beginPath(); ctx.moveTo(x+t/2,y+t*0.24); ctx.lineTo(x+t*0.76,y+t/2);
+    ctx.lineTo(x+t/2,y+t*0.76); ctx.lineTo(x+t*0.24,y+t/2); ctx.closePath(); ctx.stroke();
+    disc(x+t/2,y+t/2,t*0.05,seen?PAL.turq:'rgba(23,184,166,.4)');
+  } else if(h<0.3){ /* corner dots */
+    ctx.fillStyle='rgba(247,227,189,.5)';
+    for(const [dx,dy] of [[0.18,0.18],[0.82,0.18],[0.18,0.82],[0.82,0.82]])
+      disc(x+t*dx,y+t*dy,t*0.045,'rgba(247,227,189,.5)');
+  } else if(h<0.4){ /* crack */
+    ctx.strokeStyle='rgba(90,40,20,.5)'; ctx.lineWidth=1.2; ctx.beginPath();
+    ctx.moveTo(x+t*0.15,y+t*(0.3+h)); ctx.lineTo(x+t*0.45,y+t*0.5);
+    ctx.lineTo(x+t*0.7,y+t*(0.35+h*0.5)); ctx.stroke();
+  }
+}
+function drawWallTile(x,y,tx,ty,t,seen){
+  const h=tileHash(tx*3+1,ty*5+2,G.courtIdx);
+  const lift=t*0.22;
+  /* shadow side */
+  ctx.fillStyle=G.eclipseMode?'#241033':'#4e1826';
+  ctx.fillRect(x,y+t-lift,t,lift);
+  /* stone top */
+  const top=G.eclipseMode?(h<0.5?'#4a2a5e':'#402452'):(h<0.5?'#7e2a1a':'#6f2417');
+  ctx.fillStyle=seen?top:(G.eclipseMode?'#38204a':'#5c1f13');
+  ctx.fillRect(x,y,t,t-lift);
+  ctx.fillStyle='rgba(255,205,140,.35)'; ctx.fillRect(x,y,t,Math.max(2,t*0.08));
+  ctx.fillStyle='rgba(0,0,0,.18)'; ctx.fillRect(x,y+t-lift-2,t,2);
+  ctx.strokeStyle='rgba(60,18,24,.55)'; ctx.lineWidth=1;
+  ctx.strokeRect(x+0.5,y+0.5,t-1,t-lift-1);
+  /* carved step motif on some blocks */
+  if(h<0.34&&t>22){
+    ctx.strokeStyle=h<0.17?'rgba(47,212,196,.75)':'rgba(255,217,77,.7)';
+    ctx.lineWidth=Math.max(1.4,t*0.05); const u=t*0.52, gx=x+(t-u)/2, gy=y+(t-lift-u)/2;
+    ctx.beginPath(); ctx.moveTo(gx,gy+u); ctx.lineTo(gx,gy); ctx.lineTo(gx+u,gy);
+    ctx.lineTo(gx+u,gy+u*0.62); ctx.lineTo(gx+u*0.4,gy+u*0.62);
+    ctx.lineTo(gx+u*0.4,gy+u*0.32); ctx.lineTo(gx+u*0.68,gy+u*0.32); ctx.stroke();
+  }
+  /* decor on wall tops: cacti, agave, braziers, pots */
+  const dh=tileHash(tx*7+3,ty*11+1,99);
+  const cx=x+t/2, cy=y+(t-lift)/2;
+  if(dh<0.07&&t>24){ /* cactus */
+    ctx.fillStyle='#1e8a5a';
+    rr(cx-t*0.11,cy-t*0.34,t*0.22,t*0.68,t*0.1); ctx.fill();
+    rr(cx-t*0.3,cy-t*0.12,t*0.16,t*0.3,t*0.07); ctx.fill();
+    rr(cx+t*0.15,cy-t*0.24,t*0.16,t*0.38,t*0.07); ctx.fill();
+    disc(cx,cy-t*0.38,t*0.07,'#ff5d8f');
+  } else if(dh<0.13&&t>24){ /* agave */
+    ctx.fillStyle='#17a398';
+    for(let i=0;i<7;i++){ const a=-Math.PI/2+(i-3)*0.42;
+      ctx.beginPath(); ctx.moveTo(cx,cy+t*0.22);
+      ctx.lineTo(cx+Math.cos(a-0.13)*t*0.4,cy+t*0.22+Math.sin(a-0.13)*t*0.4);
+      ctx.lineTo(cx+Math.cos(a)*t*0.48,cy+t*0.22+Math.sin(a)*t*0.48);
+      ctx.lineTo(cx+Math.cos(a+0.13)*t*0.4,cy+t*0.22+Math.sin(a+0.13)*t*0.4);
+      ctx.closePath(); ctx.fill(); }
+  } else if(dh<0.17&&t>24){ /* brazier */
+    ctx.fillStyle='#6b3418';
+    ctx.beginPath(); ctx.moveTo(cx-t*0.24,cy); ctx.lineTo(cx+t*0.24,cy);
+    ctx.lineTo(cx+t*0.13,cy+t*0.24); ctx.lineTo(cx-t*0.13,cy+t*0.24); ctx.closePath(); ctx.fill();
+    const fl=1+Math.sin(G.animT*9+tx*2+ty)*0.18;
+    ctx.fillStyle='#ff8a2a';
+    ctx.beginPath(); ctx.moveTo(cx-t*0.15,cy);
+    ctx.quadraticCurveTo(cx,cy-t*0.5*fl,cx+t*0.15,cy); ctx.closePath(); ctx.fill();
+    ctx.fillStyle=PAL.goldHi;
+    ctx.beginPath(); ctx.moveTo(cx-t*0.07,cy);
+    ctx.quadraticCurveTo(cx,cy-t*0.3*fl,cx+t*0.07,cy); ctx.closePath(); ctx.fill();
+  } else if(dh<0.2&&t>24){ /* clay pot */
+    ctx.fillStyle='#8a4a6b';
+    ctx.beginPath(); ctx.ellipse(cx,cy+t*0.05,t*0.2,t*0.24,0,0,TAU); ctx.fill();
+    ctx.fillStyle=PAL.turq; ctx.fillRect(cx-t*0.13,cy-t*0.22,t*0.26,t*0.09);
+  }
+}
+function drawCourt(){
+  const t=G.tile;
+  /* temple platform frame */
+  const fx=G.ox-14, fy=G.oy-14, fw=G.gw*t+28, fh=G.gh*t+28;
+  ctx.fillStyle='rgba(0,0,0,.45)'; rr(fx+6,fy+10,fw,fh,14); ctx.fill();
+  ctx.fillStyle=G.eclipseMode?'#3a1c4d':'#7c2d33'; rr(fx,fy,fw,fh,14); ctx.fill();
+  grecaStrip(fx+8,fy+3,fw-16,9,26,PAL.goldHi,'rgba(0,0,0,0)');
+  grecaStrip(fx+8,fy+fh-12,fw-16,9,26,PAL.goldHi,'rgba(0,0,0,0)');
+  ctx.strokeStyle=PAL.gold; ctx.lineWidth=2.5; rr(fx,fy,fw,fh,14); ctx.stroke();
+  for(let y=0;y<G.gh;y++)for(let x=0;x<G.gw;x++){
+    const {x:px,y:py}=tileXY(x,y), seen=G.explored.has(key2(x,y));
+    if(G.grid[y][x]===1)drawWallTile(px,py,x,y,t,seen);
+    else drawFloorTile(px,py,x,y,t,seen);
+  }
+  /* dotted route */
+  if(G.player.path.length){
+    ctx.fillStyle='rgba(47,212,196,.95)';
+    G.player.path.forEach(([x,y],i)=>{
+      if(i%1===0)disc(G.ox+(x+0.5)*t,G.oy+(y+0.5)*t,Math.max(2.4,t*0.09),'rgba(47,212,196,.95)');});
+    if(G.player.pathTarget){ const tp=G.player.pathTarget;
+      ring(G.ox+(tp.x+0.5)*t,G.oy+(tp.y+0.5)*t,t*0.34,2.4,PAL.turqHi); }
+  }
+  /* sun switches */
+  for(const s of G.switches){
+    const cx=G.ox+(s.x+0.5)*t, cy=G.oy+(s.y+0.5)*t;
+    const anyOpen=[...G.gates.values()].some(g=>g.id===s.id&&g.open);
+    disc(cx,cy,t*0.4,'#8c5a20'); disc(cx,cy,t*0.34,anyOpen?PAL.gold:'#b08a4a');
+    sunDisc(cx,cy,t*0.2,G.animT*0.4,PAL.cream,PAL.terraLo);
+    ctx.fillStyle=PAL.ink; ctx.font='bold '+Math.max(9,t*0.26)+'px Georgia,serif';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(String(s.id+1),cx,cy+t*0.02);
+  }
+  /* rotating sun-gates */
+  for(const gt of G.gates.values()){
+    const cx=G.ox+(gt.x+0.5)*t, cy=G.oy+(gt.y+0.5)*t;
+    const target=gt.open?0:Math.PI/2;
+    const e=1-Math.pow(1-gt.rotT,3);
+    const rot=lerp(gt.rotFrom,target,e);
+    /* gate posts */
+    ctx.fillStyle='#7c2d33';
+    ctx.fillRect(cx-t*0.5,cy-t*0.5,t*0.16,t); ctx.fillRect(cx+t*0.34,cy-t*0.5,t*0.16,t);
+    ctx.fillStyle=PAL.gold;
+    ctx.fillRect(cx-t*0.5,cy-t*0.5,t*0.16,t*0.12); ctx.fillRect(cx+t*0.34,cy-t*0.5,t*0.16,t*0.12);
+    ctx.save(); ctx.translate(cx,cy); ctx.rotate(rot);
+    ctx.fillStyle=gt.open?'#c97a3a':'#a83f26';
+    rr(-t*0.46,-t*0.17,t*0.92,t*0.34,t*0.08); ctx.fill();
+    ctx.strokeStyle=PAL.goldHi; ctx.lineWidth=2; rr(-t*0.46,-t*0.17,t*0.92,t*0.34,t*0.08); ctx.stroke();
+    grecaStrip(-t*0.4,-t*0.11,t*0.8,t*0.22,t*0.2,PAL.turqHi,'rgba(0,0,0,0)');
+    ctx.restore();
+    sunDisc(cx,cy,t*0.17,G.animT*0.6,PAL.goldHi,PAL.terra);
+    ctx.fillStyle='#fff'; ctx.font='bold '+Math.max(9,t*0.26)+'px Georgia,serif';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(String(gt.id+1),cx,cy);
+  }
+  /* locked gates */
+  for(const k of G.locks){
+    const [lx,ly]=k.split(',').map(Number);
+    const px=G.ox+lx*t, py=G.oy+ly*t, cx=px+t/2, cy=py+t/2;
+    ctx.fillStyle='#5e3a1a'; ctx.fillRect(px,py,t,t);
+    ctx.fillStyle='#7a4d22';
+    for(let i=0;i<4;i++)ctx.fillRect(px+t*(0.08+i*0.24),py+t*0.04,t*0.15,t*0.92);
+    ctx.fillStyle='#3d2c14'; ctx.fillRect(px,py+t*0.42,t,t*0.16);
+    disc(cx,cy,t*0.2,PAL.gold); ring(cx,cy,t*0.2,2,'#8a4d12');
+    disc(cx,cy-t*0.04,t*0.06,PAL.ink);
+    ctx.fillStyle=PAL.ink; ctx.fillRect(cx-t*0.035,cy-t*0.02,t*0.07,t*0.13);
+  }
+  /* exit sun gate */
+  const ex=G.ox+(G.exit.x+0.5)*t, ey=G.oy+(G.exit.y+0.5)*t;
+  const awake=G.courtShardsGot>=courtDef().shards;
+  const pulse=awake?1+Math.sin(G.animT*4)*0.08:1;
+  if(awake){ const gl=ctx.createRadialGradient(ex,ey,2,ex,ey,t*1.3);
+    gl.addColorStop(0,'rgba(255,217,77,.75)'); gl.addColorStop(1,'rgba(255,217,77,0)');
+    ctx.fillStyle=gl; ctx.fillRect(ex-t*1.3,ey-t*1.3,t*2.6,t*2.6); }
+  sunDisc(ex,ey,t*0.34*pulse,G.animT*(awake?0.9:0.15),
+    awake?PAL.goldHi:'#a88a5e', awake?PAL.gold:'#7a6242');
+  ctx.fillStyle=awake?PAL.ink:'#5e4a30';
+  ctx.font='bold '+Math.max(8,t*0.22)+'px Georgia,serif';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(awake?'EXIT':'✦',ex,ey);
+  /* entrance marker */
+  const sx=G.ox+1.5*t, sy=G.oy+1.5*t;
+  ring(sx,sy,t*0.36,2.2,'rgba(47,212,196,.8)');
+  /* shards & keys */
+  for(const s of G.shards){ if(s.got)continue;
+    const cx=G.ox+(s.x+0.5)*t, cy=G.oy+(s.y+0.5)*t+Math.sin(G.animT*3+s.phase)*t*0.05;
+    const gl=ctx.createRadialGradient(cx,cy,1,cx,cy,t*0.75);
+    gl.addColorStop(0,'rgba(255,217,77,.65)'); gl.addColorStop(1,'rgba(255,217,77,0)');
+    ctx.fillStyle=gl; ctx.fillRect(cx-t*0.75,cy-t*0.75,t*1.5,t*1.5);
+    shardIcon(cx,cy,t*0.3,Math.sin(G.animT*2+s.phase)*0.25);
+    if(Math.sin(G.animT*5+s.phase*3)>0.86)
+      disc(cx+t*0.24,cy-t*0.3,2,'#fff8d0');
+  }
+  for(const k of G.keys){ if(k.got)continue;
+    const cx=G.ox+(k.x+0.5)*t, cy=G.oy+(k.y+0.5)*t+Math.sin(G.animT*2.6)*t*0.05;
+    disc(cx,cy,t*0.34,'rgba(255,217,77,.3)');
+    keyIcon(cx,cy,t*0.34);
+  }
+}
+
+function drawInti(){
+  const t=G.tile, p=G.player;
+  const x=G.ox+p.x*t, y=G.oy+p.y*t;
+  const bob=Math.abs(Math.sin(p.walk))*t*0.06;
+  /* gold halo so Inti reads at thumbnail size */
+  const halo=ctx.createRadialGradient(x,y-t*0.25,2,x,y-t*0.25,t*1.05);
+  halo.addColorStop(0,'rgba(255,217,77,.5)'); halo.addColorStop(0.55,'rgba(255,176,58,.22)');
+  halo.addColorStop(1,'rgba(255,176,58,0)');
+  ctx.fillStyle=halo; ctx.fillRect(x-t*1.05,y-t*1.3,t*2.1,t*2.1);
+  ring(x,y-t*0.25,t*0.72,2,'rgba(255,217,77,.55)');
+  ctx.fillStyle='rgba(40,10,20,.4)';
+  ctx.beginPath(); ctx.ellipse(x,y+t*0.4,t*0.38,t*0.14,0,0,TAU); ctx.fill();
+  ctx.save(); ctx.translate(x,y-bob); ctx.scale(p.face,1);
+  const u=t/17;
+  /* red cloak flowing behind */
+  const sway=Math.sin(p.walk*0.9)*3*u;
+  ctx.fillStyle=PAL.red;
+  ctx.beginPath(); ctx.moveTo(-2*u,-8*u);
+  ctx.quadraticCurveTo(-17*u,-4*u+sway,-15*u,13*u+sway);
+  ctx.quadraticCurveTo(-7*u,9*u,-3*u,13*u);
+  ctx.lineTo(5*u,13*u); ctx.lineTo(6*u,-8*u); ctx.closePath(); ctx.fill();
+  ctx.fillStyle=PAL.redHi;
+  ctx.beginPath(); ctx.moveTo(-2*u,-8*u);
+  ctx.quadraticCurveTo(-12*u,-3*u+sway,-11*u,10*u+sway);
+  ctx.lineTo(-3*u,11*u); ctx.lineTo(2*u,-6*u); ctx.closePath(); ctx.fill();
+  /* gold greca trim on cloak hem */
+  ctx.strokeStyle=PAL.goldHi; ctx.lineWidth=1.8*u;
+  ctx.beginPath(); ctx.moveTo(-13*u,11*u+sway); ctx.lineTo(-6*u,8*u);
+  ctx.lineTo(0,11*u); ctx.lineTo(5*u,11*u); ctx.stroke();
+  /* tunic + sash */
+  ctx.fillStyle=PAL.cream; rr(-6*u,-9*u,13*u,15*u,4*u); ctx.fill();
+  ctx.fillStyle=PAL.turq; ctx.fillRect(-6*u,-1*u,13*u,4*u);
+  ctx.fillStyle=PAL.gold; ctx.fillRect(-6*u,3*u,13*u,2*u);
+  /* legs / sandals */
+  const step=Math.sin(p.walk)*5*u;
+  ctx.strokeStyle='#8a5a34'; ctx.lineWidth=3.4*u; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(-2*u,6*u); ctx.lineTo(-2*u+step,14*u); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(3*u,6*u); ctx.lineTo(3*u-step,14*u); ctx.stroke();
+  /* arm holding a little sun standard */
+  ctx.strokeStyle='#a06a3c'; ctx.lineWidth=3.2*u;
+  ctx.beginPath(); ctx.moveTo(5*u,-6*u); ctx.lineTo(12*u,1*u); ctx.stroke();
+  ctx.strokeStyle='#6b3418'; ctx.lineWidth=2.2*u;
+  ctx.beginPath(); ctx.moveTo(12*u,6*u); ctx.lineTo(13*u,-14*u); ctx.stroke();
+  sunDisc(13*u,-17*u,6.5*u,G.animT*0.8,PAL.goldHi,PAL.gold);
+  /* gold sun-mask: rayed disc face */
+  sunDisc(1*u,-15*u,10.5*u,0,PAL.goldHi,PAL.gold);
+  disc(1*u,-15*u,8.2*u,'#ffcf5e');
+  ctx.fillStyle=PAL.ink;
+  ctx.beginPath(); ctx.ellipse(-2.4*u,-16*u,1.5*u,2.1*u,0,0,TAU); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(4.4*u,-16*u,1.5*u,2.1*u,0,0,TAU); ctx.fill();
+  ctx.strokeStyle='#8a4d12'; ctx.lineWidth=1.6*u;
+  ctx.beginPath(); ctx.arc(1*u,-13.4*u,3.4*u,0.25,Math.PI-0.25); ctx.stroke();
+  disc(-5.4*u,-12.6*u,1.7*u,'rgba(232,69,47,.65)');
+  disc(7.4*u,-12.6*u,1.7*u,'rgba(232,69,47,.65)');
+  /* turquoise brow jewel */
+  ctx.fillStyle=PAL.turqHi;
+  ctx.beginPath(); ctx.moveTo(1*u,-24.5*u); ctx.lineTo(3.4*u,-21*u);
+  ctx.lineTo(1*u,-18.6*u); ctx.lineTo(-1.4*u,-21*u); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  /* name tag */
+  ctx.font='bold 11px Georgia,serif'; ctx.textAlign='center';
+  const label='INTI';
+  ctx.fillStyle='rgba(36,11,46,.72)';
+  rr(x-20,y-t*1.78,40,15,7); ctx.fill();
+  ctx.fillStyle=PAL.goldHi; ctx.textBaseline='middle';
+  ctx.fillText(label,x,y-t*1.78+8);
+}
+function drawGuardian(gd){
+  const t=G.tile, x=G.ox+gd.x*t, y=G.oy+gd.y*t, u=t/25;
+  const bob=Math.sin(gd.phase)*1.6*u;
+  ctx.fillStyle='rgba(40,10,20,.42)';
+  ctx.beginPath(); ctx.ellipse(x,y+t*0.36,t*0.34,t*0.13,0,0,TAU); ctx.fill();
+  /* warning ring when close to Inti */
+  const pd=Math.hypot(gd.x-G.player.x,gd.y-G.player.y);
+  if(pd<2.4)ring(x,y,t*0.46,2,'rgba(232,69,47,'+(0.35+0.3*Math.sin(G.animT*7))+')');
+  ctx.save(); ctx.translate(x,y+bob); ctx.scale(gd.face,1);
+  const C=gd.kind.col, A=gd.kind.accent, stone='#9a7a63', stoneHi='#b89478';
+  if(gd.kind.kind==='condor'){
+    ctx.fillStyle=C;
+    for(const s of [-1,1]){ ctx.save(); ctx.scale(s,1);
+      const flap=Math.sin(gd.phase*1.4)*5*u;
+      ctx.beginPath(); ctx.moveTo(0,-4*u);
+      ctx.quadraticCurveTo(15*u,-13*u+flap,19*u,-3*u+flap);
+      ctx.quadraticCurveTo(10*u,2*u,0,3*u); ctx.closePath(); ctx.fill();
+      ctx.fillStyle=A; ctx.beginPath(); ctx.moveTo(9*u,-6*u+flap*0.7);
+      ctx.lineTo(19*u,-3*u+flap); ctx.lineTo(10*u,1*u); ctx.closePath(); ctx.fill();
+      ctx.fillStyle=C; ctx.restore(); }
+    ctx.fillStyle=stone; ctx.beginPath(); ctx.ellipse(0,2*u,8*u,11*u,0,0,TAU); ctx.fill();
+    ctx.fillStyle='#f2e3c8'; disc(0,-10*u,6.4*u,'#f2e3c8');
+    ctx.fillStyle=PAL.gold; ctx.beginPath(); ctx.moveTo(-2.4*u,-8*u);
+    ctx.lineTo(3.6*u,-6.4*u); ctx.lineTo(-2.4*u,-4.6*u); ctx.closePath(); ctx.fill();
+    disc(-2.2*u,-11*u,1.5*u,PAL.redHi); disc(2.8*u,-11*u,1.5*u,PAL.redHi);
+  } else if(gd.kind.kind==='jaguar'){
+    ctx.fillStyle=C;
+    ctx.beginPath(); ctx.ellipse(0,4*u,13*u,8.5*u,0,0,TAU); ctx.fill();
+    disc(11*u,-3*u,7.6*u,C);
+    for(const s of [-1,1]){ ctx.beginPath();
+      ctx.moveTo(11*u+s*6*u,-8*u); ctx.lineTo(11*u+s*8.4*u,-14*u);
+      ctx.lineTo(11*u+s*1.6*u,-10.4*u); ctx.closePath(); ctx.fill(); }
+    ctx.strokeStyle=C; ctx.lineWidth=3.6*u; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(-12*u,2*u);
+    ctx.quadraticCurveTo(-19*u,-4*u,-16*u,-11*u+Math.sin(gd.phase)*2*u); ctx.stroke();
+    ctx.fillStyle=PAL.ink;
+    for(const [sx,sy] of [[-7,0],[-2,6],[3,-1],[7,5],[-9,7],[12,-6]])
+      disc(sx*u,sy*u,1.9*u,'rgba(43,16,48,.8)');
+    disc(9*u,-4.4*u,1.6*u,PAL.turqHi); disc(14.6*u,-4.4*u,1.6*u,PAL.turqHi);
+    ctx.fillStyle='#fff';
+    ctx.beginPath(); ctx.moveTo(8.6*u,1.6*u); ctx.lineTo(10*u,5*u); ctx.lineTo(11.4*u,1.6*u); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(13.4*u,1.6*u); ctx.lineTo(14.8*u,5*u); ctx.lineTo(16.2*u,1.6*u); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle='#8a4d12'; ctx.lineWidth=3*u;
+    for(const lx of [-8,6]){ ctx.beginPath(); ctx.moveTo(lx*u,10*u); ctx.lineTo(lx*u,15*u); ctx.stroke(); }
+  } else if(gd.kind.kind==='serpent'){
+    ctx.strokeStyle=C; ctx.lineWidth=7*u; ctx.lineCap='round';
+    ctx.beginPath();
+    for(let i=0;i<=10;i++){ const px=(-14+i*2.6)*u,
+        py=(8+Math.sin(gd.phase+i*0.9)*4.4)*u;
+      if(i===0)ctx.moveTo(px,py); else ctx.lineTo(px,py); }
+    ctx.stroke();
+    ctx.strokeStyle=A; ctx.lineWidth=2*u;
+    ctx.beginPath();
+    for(let i=0;i<=10;i++){ const px=(-14+i*2.6)*u,
+        py=(5.6+Math.sin(gd.phase+i*0.9)*4.4)*u;
+      if(i===0)ctx.moveTo(px,py); else ctx.lineTo(px,py); }
+    ctx.stroke();
+    const hx=13*u, hy=(-2+Math.sin(gd.phase+9)*3)*u;
+    ctx.fillStyle=C; ctx.beginPath(); ctx.ellipse(hx,hy,7.4*u,5.6*u,0,0,TAU); ctx.fill();
+    ctx.fillStyle=A;
+    for(let i=0;i<5;i++){ const a=-2.4+i*0.55;
+      ctx.beginPath(); ctx.moveTo(hx-3*u,hy-2*u);
+      ctx.lineTo(hx-3*u+Math.cos(a)*8*u,hy-2*u+Math.sin(a)*8*u);
+      ctx.lineTo(hx+1*u,hy-4*u); ctx.closePath(); ctx.fill(); }
+    disc(hx+2.6*u,hy-1.6*u,1.6*u,PAL.redHi);
+    ctx.strokeStyle=PAL.redHi; ctx.lineWidth=1.7*u;
+    ctx.beginPath(); ctx.moveTo(hx+7*u,hy+1*u); ctx.lineTo(hx+12*u,hy+1*u);
+    ctx.moveTo(hx+12*u,hy+1*u); ctx.lineTo(hx+14.4*u,hy-1.2*u);
+    ctx.moveTo(hx+12*u,hy+1*u); ctx.lineTo(hx+14.4*u,hy+3.2*u); ctx.stroke();
+  } else if(gd.kind.kind==='owl'){
+    ctx.fillStyle=C; ctx.beginPath(); ctx.ellipse(0,2*u,10.5*u,12.5*u,0,0,TAU); ctx.fill();
+    ctx.fillStyle=stoneHi; ctx.beginPath(); ctx.ellipse(0,6*u,6.8*u,8*u,0,0,TAU); ctx.fill();
+    for(const s of [-1,1]){ ctx.fillStyle=C; ctx.beginPath();
+      ctx.moveTo(s*4*u,-10*u); ctx.lineTo(s*9*u,-16*u); ctx.lineTo(s*10*u,-7*u);
+      ctx.closePath(); ctx.fill(); }
+    disc(-4.4*u,-5*u,4.4*u,'#f7e3bd'); disc(4.4*u,-5*u,4.4*u,'#f7e3bd');
+    disc(-4.4*u,-5*u,2.1*u,PAL.ink); disc(4.4*u,-5*u,2.1*u,PAL.ink);
+    disc(-3.7*u,-5.8*u,0.7*u,'#fff'); disc(5.1*u,-5.8*u,0.7*u,'#fff');
+    ctx.fillStyle=PAL.gold; ctx.beginPath(); ctx.moveTo(-2*u,-0.6*u);
+    ctx.lineTo(2*u,-0.6*u); ctx.lineTo(0,2.6*u); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle=A; ctx.lineWidth=2*u;
+    for(let i=0;i<3;i++){ ctx.beginPath();
+      ctx.arc(0,(4+i*4)*u,4.6*u,0.3,Math.PI-0.3); ctx.stroke(); }
+    ctx.strokeStyle=PAL.gold; ctx.lineWidth=2.2*u; ctx.lineCap='round';
+    for(const s of [-1,1]){ ctx.beginPath(); ctx.moveTo(s*4*u,14*u);
+      ctx.lineTo(s*4*u,16.6*u); ctx.stroke(); }
+  } else { /* scorpion */
+    ctx.fillStyle=C; ctx.beginPath(); ctx.ellipse(-1*u,5*u,11*u,7*u,0,0,TAU); ctx.fill();
+    ctx.strokeStyle=C; ctx.lineWidth=4.6*u; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(-10*u,3*u);
+    ctx.quadraticCurveTo(-19*u,-4*u,-13*u,-13*u); ctx.stroke();
+    ctx.fillStyle=A; ctx.beginPath(); ctx.moveTo(-13*u,-18*u);
+    ctx.lineTo(-9.4*u,-11*u); ctx.lineTo(-16.6*u,-11*u); ctx.closePath(); ctx.fill();
+    for(const s of [-1,1]){ ctx.strokeStyle=C; ctx.lineWidth=3.4*u;
+      ctx.beginPath(); ctx.moveTo(8*u,2*u+s*3*u);
+      ctx.quadraticCurveTo(15*u,s*8*u,17*u,s*11*u); ctx.stroke();
+      ctx.fillStyle=C; disc(17.6*u,s*11.6*u,3.6*u,C);
+      ctx.fillStyle=PAL.plumDeep; disc(19.4*u,s*11.6*u,1.8*u,PAL.plumDeep); }
+    ctx.strokeStyle='#7c2233'; ctx.lineWidth=2.4*u;
+    for(let i=0;i<3;i++)for(const s of [-1,1]){
+      ctx.beginPath(); ctx.moveTo((-6+i*5)*u,10*u);
+      ctx.lineTo((-8+i*5)*u,15.4*u); ctx.stroke(); }
+    disc(6.6*u,2.4*u,1.7*u,PAL.goldHi); disc(6.6*u,7*u,1.7*u,PAL.goldHi);
+    ctx.strokeStyle=A; ctx.lineWidth=2*u;
+    ctx.beginPath(); ctx.moveTo(-8*u,1*u); ctx.lineTo(6*u,1*u); ctx.stroke();
+  }
+  ctx.restore();
+  /* kind label */
+  ctx.font='bold 10px Georgia,serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  const wdt=ctx.measureText(gd.kind.name.toUpperCase()).width+14;
+  ctx.fillStyle='rgba(36,11,46,.7)'; rr(x-wdt/2,y-t*0.82,wdt,14,7); ctx.fill();
+  ctx.fillStyle=PAL.cream;
+  ctx.fillText(gd.kind.name.toUpperCase(),x,y-t*0.82+7.5);
+}
+function drawParticles(){
+  for(const p of G.particles){
+    ctx.globalAlpha=1-p.t/p.life;
+    disc(G.ox+p.x*G.tile,G.oy+p.y*G.tile,p.r,p.col);
+  }
+  ctx.globalAlpha=1;
+  ctx.font='bold 15px Georgia,serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  for(const f of G.floaters){
+    ctx.globalAlpha=1-f.t/1.6;
+    const x=G.ox+f.x*G.tile, y=G.oy+f.y*G.tile;
+    ctx.fillStyle='rgba(36,11,46,.75)';
+    const wdt=ctx.measureText(f.text).width+16;
+    rr(x-wdt/2,y-11,wdt,22,10); ctx.fill();
+    ctx.fillStyle=f.col; ctx.fillText(f.text,x,y+1);
+  }
+  ctx.globalAlpha=1;
+}
+
+/* ---------- HUD ---------- */
+function banner(x,y,w,h,col,sym){
+  ctx.fillStyle='rgba(0,0,0,.3)'; ctx.fillRect(x+3,y+4,w,h);
+  ctx.fillStyle=col; ctx.beginPath();
+  ctx.moveTo(x,y); ctx.lineTo(x+w,y); ctx.lineTo(x+w,y+h);
+  ctx.lineTo(x+w/2,y+h-13); ctx.lineTo(x,y+h); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle=PAL.goldHi; ctx.lineWidth=1.6; ctx.stroke();
+  grecaStrip(x+3,y+3,w-6,10,13,PAL.goldHi,'rgba(0,0,0,0)');
+  if(sym==='sun')sunDisc(x+w/2,y+h*0.52,w*0.24,0,PAL.goldHi,PAL.gold);
+  else if(sym==='eye')drawGlyphIcon('eye',x+w/2,y+h*0.52,w*0.3,PAL.cream);
+  else shardIcon(x+w/2,y+h*0.52,w*0.3,0);
+}
+function hudButton(x,y,w,label,fn,active){
+  ctx.fillStyle=active?PAL.turq:'rgba(56,20,58,.85)';
+  rr(x,y,w,30,9); ctx.fill();
+  ctx.strokeStyle=PAL.gold; ctx.lineWidth=1.6; rr(x,y,w,30,9); ctx.stroke();
+  ctx.fillStyle=active?PAL.plumDeep:PAL.cream;
+  ctx.font='bold 13px Georgia,serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(label,x+w/2,y+16);
+  clickZones.push({x,y,w,h:30,fn});
+}
+function drawHUD(){
+  clickZones=[];
+  /* top bar */
+  const grd=ctx.createLinearGradient(0,0,0,66);
+  grd.addColorStop(0,'#571f3d'); grd.addColorStop(1,'#3d1438');
+  ctx.fillStyle=grd; ctx.fillRect(0,0,W,66);
+  grecaStrip(0,58,W,8,32,PAL.gold,'rgba(0,0,0,0)');
+  sunDisc(36,30,17,G.animT*0.25,PAL.goldHi,PAL.gold);
+  ctx.textAlign='left'; ctx.textBaseline='middle';
+  ctx.fillStyle=PAL.cream; ctx.font='bold 21px Georgia,serif';
+  ctx.fillText('SUNSTONE',62,21);
+  ctx.fillStyle=PAL.sand; ctx.font='italic 12.5px Georgia,serif';
+  ctx.fillText('The Solstice Maze · seed '+seedStr,62,43);
+  const def=courtDef();
+  /* court plaque */
+  ctx.fillStyle='rgba(0,0,0,.28)'; rr(318,8,238,44,10); ctx.fill();
+  ctx.strokeStyle='rgba(255,176,58,.7)'; ctx.lineWidth=1.4; rr(318,8,238,44,10); ctx.stroke();
+  ctx.textAlign='center';
+  ctx.fillStyle=PAL.goldHi; ctx.font='bold 17px Georgia,serif';
+  ctx.fillText(def.name+' — '+def.sub,437,23);
+  ctx.fillStyle=PAL.cream; ctx.font='12px Georgia,serif';
+  ctx.fillText(G.eclipseMode?'endless eclipse court':'court '+(G.courtIdx+1)+' of 4 · '+def.gw+'×'+def.gh,437,42);
+  /* shards */
+  shardIcon(586,24,12,0);
+  ctx.textAlign='left'; ctx.fillStyle=PAL.cream; ctx.font='bold 17px Georgia,serif';
+  ctx.fillText(totalShards()+' / '+TOTAL_SHARDS,604,24);
+  ctx.fillStyle=PAL.sand; ctx.font='11.5px Georgia,serif';
+  ctx.fillText('court '+G.courtShardsGot+'/'+def.shards,604,43);
+  /* keys */
+  keyIcon(696,24,12);
+  ctx.fillStyle=PAL.cream; ctx.font='bold 17px Georgia,serif';
+  ctx.fillText('× '+G.keysHeld,716,24);
+  ctx.fillStyle=PAL.sand; ctx.font='11.5px Georgia,serif';
+  ctx.fillText('brass keys',716,43);
+  /* timer + steps */
+  ctx.fillStyle=PAL.cream; ctx.font='bold 17px Georgia,serif';
+  ctx.fillText('◷ '+fmtTime(G.time),792,24);
+  ctx.fillStyle=PAL.sand; ctx.font='11.5px Georgia,serif';
+  ctx.fillText(G.totalSteps+' steps',792,43);
+  /* eclipse meter */
+  ctx.fillStyle=PAL.sand; ctx.font='bold 11px Georgia,serif';
+  ctx.fillText('ECLIPSE',884,14);
+  ctx.fillStyle='rgba(0,0,0,.4)'; rr(884,22,150,17,8); ctx.fill();
+  const ew=150*clamp(G.eclipse/100,0,1);
+  const eg=ctx.createLinearGradient(884,0,1034,0);
+  eg.addColorStop(0,PAL.gold); eg.addColorStop(0.65,'#e86a2a'); eg.addColorStop(1,PAL.redHi);
+  ctx.fillStyle=eg; if(ew>4){rr(884,22,ew,17,8);ctx.fill();}
+  sunDisc(884+clamp(ew,10,140),30.5,7,0,PAL.goldHi,PAL.terraLo);
+  disc(884+clamp(ew,10,140)+G.eclipse*0.09,28,6,'#2b1030');
+  ctx.fillStyle=PAL.cream; ctx.font='bold 12px Georgia,serif';
+  ctx.fillText(Math.floor(G.eclipse)+'%',1042,31);
+  /* glyphs owned */
+  G.glyphs.forEach((id,i)=>{
+    const g=glyphById(id), gx=1090+i*31;
+    disc(gx,21,12,'rgba(0,0,0,.35)'); ring(gx,21,12,1.6,g.col);
+    drawGlyphIcon(g.icon,gx,21,7.5,g.col);
+  });
+  /* buttons */
+  hudButton(1046,36,62,'Map M',()=>{G.mapOpen=!G.mapOpen;},G.mapOpen);
+  hudButton(1114,36,62,'Help H',()=>{G.help=!G.help;},G.help);
+  hudButton(1182,36,84,AudioSys.on?'Music On':'Music Off',()=>{
+    AudioSys.init(); AudioSys.on=!AudioSys.on; },AudioSys.on);
+  /* side banners */
+  banner(8,84,44,128,PAL.red,'sun');
+  banner(8,226,44,128,PAL.turq,'eye');
+  banner(W-52,84,44,128,PAL.turq,'shard');
+  banner(W-52,226,44,128,PAL.red,'sun');
+  banner(8,368,44,128,'#7a4fd0','shard');
+  banner(W-52,368,44,128,'#e07b2a','eye');
+  /* toast */
+  if(G.toastT>0&&G.toast){
+    ctx.globalAlpha=clamp(G.toastT,0,1);
+    ctx.font='bold 16px Georgia,serif';
+    const wdt=ctx.measureText(G.toast).width+44;
+    ctx.fillStyle='rgba(36,11,46,.88)'; rr((W-wdt)/2,648,wdt,34,17); ctx.fill();
+    ctx.strokeStyle=PAL.gold; ctx.lineWidth=1.6; rr((W-wdt)/2,648,wdt,34,17); ctx.stroke();
+    ctx.fillStyle=PAL.cream; ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(G.toast,W/2,666);
+    ctx.globalAlpha=1;
+  }
+  drawFooter();
+}
+function drawFooter(){
+  ctx.fillStyle='#2c0f30'; ctx.fillRect(0,688,W,32);
+  grecaStrip(0,688,W,7,28,PAL.turq,'rgba(0,0,0,0)');
+  ctx.fillStyle=PAL.sandHi; ctx.font='bold 14.5px Georgia,serif';
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText('4 courts  ·  27 sun shards  ·  6 glyph blessings  ·  5 guardian kinds  ·  rotating sun-gates  ·  endless Eclipse mode  ·  daily seed',W/2,707);
+}
+
+/* ---------- overlays ---------- */
+function panel(x,y,w,h){
+  ctx.fillStyle='rgba(20,5,26,.62)'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(0,0,0,.5)'; rr(x+8,y+12,w,h,18); ctx.fill();
+  const grd=ctx.createLinearGradient(0,y,0,y+h);
+  grd.addColorStop(0,'#6d2440'); grd.addColorStop(1,'#431638');
+  ctx.fillStyle=grd; rr(x,y,w,h,18); ctx.fill();
+  ctx.strokeStyle=PAL.gold; ctx.lineWidth=3; rr(x,y,w,h,18); ctx.stroke();
+  grecaStrip(x+14,y+8,w-28,13,30,PAL.goldHi,'rgba(0,0,0,0)');
+  grecaStrip(x+14,y+h-21,w-28,13,30,PAL.turqHi,'rgba(0,0,0,0)');
+}
+function drawTitle(){
+  panel(290,96,700,500);
+  sunDisc(640,208,52,G.animT*0.3,PAL.goldHi,PAL.gold);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillStyle=PAL.cream; ctx.font='bold 58px Georgia,serif';
+  ctx.fillText('SUNSTONE',640,300);
+  ctx.fillStyle=PAL.goldHi; ctx.font='italic 24px Georgia,serif';
+  ctx.fillText('— The Solstice Maze —',640,340);
+  ctx.fillStyle=PAL.sandHi; ctx.font='16.5px Georgia,serif';
+  const lines=[
+    'You are Inti, sun-priest of the terracotta temple.',
+    'Gather every sun shard to wake each court’s sun gate.',
+    'Tread sun switches to rotate the great stone gates.',
+    'Guardian statues shove you and steal your time —',
+    'if the eclipse fills, the court begins again.',
+  ];
+  lines.forEach((l,i)=>ctx.fillText(l,640,382+i*25));
+  ctx.fillStyle=PAL.turq; rr(500,522,280,48,24); ctx.fill();
+  ctx.strokeStyle=PAL.goldHi; ctx.lineWidth=2.4; rr(500,522,280,48,24); ctx.stroke();
+  ctx.fillStyle=PAL.plumDeep; ctx.font='bold 21px Georgia,serif';
+  ctx.fillText('▶  Begin the crossing',640,547);
+  clickZones.push({x:500,y:522,w:280,h:48,fn:()=>newRun()});
+  ctx.fillStyle=PAL.sand; ctx.font='13.5px Georgia,serif';
+  ctx.fillText('WASD / arrows or click to pathfind · M tablet map · P pause · H help',640,592-14);
+}
+function drawMap(){
+  panel(120,70,1040,580);
+  ctx.textAlign='left'; ctx.textBaseline='middle';
+  ctx.fillStyle=PAL.cream; ctx.font='bold 27px Georgia,serif';
+  ctx.fillText('Stone Tablet — '+courtDef().name+', '+courtDef().sub,158,112);
+  ctx.fillStyle=PAL.sand; ctx.font='italic 14px Georgia,serif';
+  ctx.fillText('Ink spreads where Inti has walked. Press M or click to close.',158,140);
+  /* tablet */
+  const tx0=158, ty0=162, tw=700, th=440;
+  ctx.fillStyle='#8a6a4a'; rr(tx0-8,ty0-8,tw+16,th+16,12); ctx.fill();
+  ctx.fillStyle='#e5cf9e'; rr(tx0,ty0,tw,th,8); ctx.fill();
+  const mt=Math.min(tw/G.gw,th/G.gh);
+  const mx=tx0+(tw-mt*G.gw)/2, my=ty0+(th-mt*G.gh)/2;
+  for(let y=0;y<G.gh;y++)for(let x=0;x<G.gw;x++){
+    const seen=G.explored.has(key2(x,y));
+    const px=mx+x*mt, py=my+y*mt;
+    if(!seen){ /* un-inked fog: dark parchment with a carved diamond glyph */
+      ctx.fillStyle=(x+y)%2?'#97703f':'#8a6538'; ctx.fillRect(px,py,mt,mt);
+      ctx.strokeStyle='rgba(247,227,189,.4)'; ctx.lineWidth=1.1;
+      ctx.beginPath(); ctx.moveTo(px+mt/2,py+mt*0.22); ctx.lineTo(px+mt*0.78,py+mt/2);
+      ctx.lineTo(px+mt/2,py+mt*0.78); ctx.lineTo(px+mt*0.22,py+mt/2);
+      ctx.closePath(); ctx.stroke();
+      disc(px+mt/2,py+mt/2,Math.max(1.2,mt*0.06),'rgba(247,227,189,.45)');
+      ctx.strokeStyle='rgba(70,45,20,.5)'; ctx.lineWidth=0.6;
+      ctx.strokeRect(px+0.3,py+0.3,mt-0.6,mt-0.6); continue; }
+    const t=G.grid[y][x];
+    ctx.fillStyle=t===1?'#7c4a2d':t===3?'#c1272d':t===2?'#5e3a1a':'#f7e3bd';
+    ctx.fillRect(px,py,mt,mt);
+    ctx.strokeStyle='rgba(90,60,30,.35)'; ctx.lineWidth=0.6;
+    ctx.strokeRect(px+0.3,py+0.3,mt-0.6,mt-0.6);
+  }
+  /* trail */
+  ctx.strokeStyle='rgba(193,39,45,.75)'; ctx.lineWidth=2.4; ctx.beginPath();
+  G.trail.forEach(([x,y],i)=>{ const px=mx+(x+0.5)*mt, py=my+(y+0.5)*mt;
+    if(i===0)ctx.moveTo(px,py); else ctx.lineTo(px,py); });
+  ctx.stroke();
+  /* marks */
+  const mark=(x,y,fn)=>{ if(G.explored.has(key2(x,y))||hasGlyph('sight'))fn(mx+(x+0.5)*mt,my+(y+0.5)*mt); };
+  const markSeen=(x,y,fn)=>{ if(G.explored.has(key2(x,y)))fn(mx+(x+0.5)*mt,my+(y+0.5)*mt); };
+  for(const s of G.shards)if(!s.got)markSeen(s.x,s.y,(x,y)=>shardIcon(x,y,mt*0.42,0));
+  for(const k of G.keys)if(!k.got)markSeen(k.x,k.y,(x,y)=>keyIcon(x,y,mt*0.44));
+  for(const s of G.switches)mark(s.x,s.y,(x,y)=>{
+    disc(x,y,mt*0.36,PAL.gold); ctx.fillStyle=PAL.ink;
+    ctx.font='bold '+Math.max(9,mt*0.5)+'px Georgia,serif'; ctx.textAlign='center';
+    ctx.fillText(String(s.id+1),x,y+1); });
+  mark(G.exit.x,G.exit.y,(x,y)=>sunDisc(x,y,mt*0.4,0,PAL.goldHi,PAL.terra));
+  for(const gd of G.guardians)mark(Math.floor(gd.x),Math.floor(gd.y),(x,y)=>{
+    disc(x,y,mt*0.34,gd.kind.col); disc(x-mt*0.12,y-mt*0.05,mt*0.07,'#fff');
+    disc(x+mt*0.12,y-mt*0.05,mt*0.07,'#fff'); });
+  const px=mx+G.player.x*mt, py=my+G.player.y*mt;
+  ring(px,py,mt*0.55,2.6,PAL.red);
+  sunDisc(px,py,mt*0.34,0,PAL.goldHi,PAL.gold);
+  ctx.fillStyle=PAL.red; ctx.font='bold 12px Georgia,serif'; ctx.textAlign='center';
+  ctx.fillText('INTI',px,py-mt*0.75);
+  /* side ledger */
+  const lx=892;
+  ctx.textAlign='left';
+  ctx.fillStyle=PAL.goldHi; ctx.font='bold 19px Georgia,serif';
+  ctx.fillText('Court ledger',lx,182);
+  const rows=[
+    ['Sun shards',totalShards()+' / '+TOTAL_SHARDS],
+    ['This court',G.courtShardsGot+' / '+courtDef().shards],
+    ['Brass keys','× '+G.keysHeld],
+    ['Time',fmtTime(G.time)],
+    ['Steps',String(G.totalSteps)],
+    ['Eclipse',Math.floor(G.eclipse)+'%'],
+    ['Explored',Math.round(100*G.explored.size/(G.gw*G.gh))+'%'],
+    ['Guardians',G.guardians.map(g=>g.kind.name).join(', ')],
+  ];
+  rows.forEach(([k,v],i)=>{
+    const y=218+i*36;
+    ctx.fillStyle='rgba(0,0,0,.25)'; rr(lx,y-15,232,30,8); ctx.fill();
+    ctx.fillStyle=PAL.sand; ctx.font='13.5px Georgia,serif';
+    ctx.fillText(k,lx+12,y);
+    ctx.fillStyle=PAL.cream; ctx.font='bold 14.5px Georgia,serif'; ctx.textAlign='right';
+    ctx.fillText(v,lx+220,y); ctx.textAlign='left';
+  });
+  ctx.fillStyle=PAL.sand; ctx.font='13px Georgia,serif';
+  ctx.fillText('Glyphs carried:',lx,522);
+  if(!G.glyphs.length)ctx.fillText('none yet — clear a court',lx,546);
+  G.glyphs.forEach((id,i)=>{ const g=glyphById(id);
+    drawGlyphIcon(g.icon,lx+16+i*44,552,14,g.col);
+    ctx.fillStyle=PAL.cream; ctx.font='10.5px Georgia,serif'; ctx.textAlign='center';
+    ctx.fillText(g.name.split(' ')[0],lx+16+i*44,578); ctx.textAlign='left'; });
+}
+function glyphCardRect(i){ return {x:170+i*330,y:196,w:300,h:330}; }
+function drawGlyphs(){
+  panel(110,64,1060,592);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  sunDisc(640,107,23,G.animT*0.4,PAL.goldHi,PAL.gold);
+  ctx.fillStyle=PAL.cream; ctx.font='bold 32px Georgia,serif';
+  ctx.fillText('The court is crossed — choose a glyph blessing',640,164);
+  G.glyphChoices.forEach((g,i)=>{
+    const c=glyphCardRect(i), hov=G.hoverCard===i;
+    const y=c.y-(hov?8:0);
+    ctx.fillStyle='rgba(0,0,0,.45)'; rr(c.x+6,y+10,c.w,c.h,16); ctx.fill();
+    const grd=ctx.createLinearGradient(0,y,0,y+c.h);
+    grd.addColorStop(0,'#f0d9a8'); grd.addColorStop(1,'#dfb878');
+    ctx.fillStyle=grd; rr(c.x,y,c.w,c.h,16); ctx.fill();
+    ctx.strokeStyle=hov?PAL.turqHi:g.col; ctx.lineWidth=hov?5:3.4;
+    rr(c.x,y,c.w,c.h,16); ctx.stroke();
+    grecaStrip(c.x+12,y+10,c.w-24,12,26,PAL.terra,'rgba(0,0,0,0)');
+    disc(c.x+c.w/2,y+108,58,'rgba(56,20,58,.92)');
+    ring(c.x+c.w/2,y+108,58,3.4,g.col);
+    drawGlyphIcon(g.icon,c.x+c.w/2,y+108,38,g.col);
+    ctx.fillStyle=PAL.ink; ctx.font='bold 25px Georgia,serif';
+    ctx.fillText(g.name,c.x+c.w/2,y+196);
+    ctx.fillStyle='#5e3a20'; ctx.font='15.5px Georgia,serif';
+    wrapText(g.desc,c.x+c.w/2,y+232,c.w-52,21);
+    ctx.fillStyle=PAL.terra; rr(c.x+70,y+c.h-52,c.w-140,36,18); ctx.fill();
+    ctx.fillStyle='#fff'; ctx.font='bold 16px Georgia,serif';
+    ctx.fillText('Choose  ['+(i+1)+']',c.x+c.w/2,y+c.h-33);
+    clickZones.push({x:c.x,y,w:c.w,h:c.h,fn:()=>chooseGlyph(i)});
+  });
+  ctx.fillStyle=PAL.sand; ctx.font='15px Georgia,serif';
+  ctx.fillText('Glyphs already carried:',640,548);
+  if(!G.glyphs.length){ ctx.fillStyle=PAL.cream;
+    ctx.fillText('none yet — this is your first blessing',640,584); }
+  G.glyphs.forEach((id,i)=>{ const g=glyphById(id);
+    const gx=640+(i-(G.glyphs.length-1)/2)*120;
+    disc(gx,586,24,'rgba(0,0,0,.35)'); ring(gx,586,24,2.4,g.col);
+    drawGlyphIcon(g.icon,gx,586,15,g.col);
+    ctx.fillStyle=PAL.cream; ctx.font='12.5px Georgia,serif';
+    ctx.fillText(g.name,gx,624); });
+}
+function wrapText(text,cx,y,maxW,lh){
+  const words=text.split(' '); let line='', yy=y;
+  for(const w of words){ const test=line?line+' '+w:w;
+    if(ctx.measureText(test).width>maxW&&line){ ctx.fillText(line,cx,yy); line=w; yy+=lh; }
+    else line=test; }
+  if(line)ctx.fillText(line,cx,yy);
+  return yy;
+}
+function gradeFor(st){
+  const score=st.shards*40-st.time*0.55-st.steps*0.12-st.hits*45;
+  return score>520?'S':score>390?'A':score>260?'B':score>140?'C':'D';
+}
+function drawLedger(){
+  const st=G.winStats||{time:G.time,steps:G.totalSteps,shards:totalShards(),hits:G.hits,glyphs:G.glyphs};
+  panel(150,44,980,636);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  sunDisc(640,106,27,G.animT*0.5,PAL.goldHi,PAL.gold);
+  ctx.fillStyle=PAL.cream; ctx.font='bold 38px Georgia,serif';
+  ctx.fillText('The Zenith is crossed — solstice noon!',640,176);
+  ctx.fillStyle=PAL.sandHi; ctx.font='italic 16px Georgia,serif';
+  ctx.fillText('Inti raises the sun standard over all four courts of the temple.',640,206);
+  /* grade seal */
+  disc(330,330,74,'rgba(0,0,0,.35)'); ring(330,330,74,4,PAL.goldHi);
+  ring(330,330,62,1.8,PAL.turqHi);
+  ctx.fillStyle=PAL.goldHi; ctx.font='bold 76px Georgia,serif';
+  ctx.fillText(gradeFor(st),330,334);
+  ctx.fillStyle=PAL.sand; ctx.font='bold 13px Georgia,serif';
+  ctx.fillText('PRIEST GRADE',330,428);
+  /* stat rows */
+  const rows=[
+    ['Courts cleared','4 / 4'],
+    ['Sun shards gathered',st.shards+' / '+TOTAL_SHARDS],
+    ['Crossing time',fmtTime(st.time)],
+    ['Steps walked',String(st.steps)],
+    ['Guardian shoves',String(st.hits)],
+    ['Seed',seedStr],
+  ];
+  rows.forEach(([k,v],i)=>{
+    const y=252+i*44;
+    ctx.fillStyle='rgba(0,0,0,.28)'; rr(460,y-18,520,38,10); ctx.fill();
+    ctx.textAlign='left'; ctx.fillStyle=PAL.sand; ctx.font='16px Georgia,serif';
+    ctx.fillText(k,486,y+1);
+    ctx.textAlign='right'; ctx.fillStyle=PAL.cream; ctx.font='bold 19px Georgia,serif';
+    ctx.fillText(v,954,y+1); ctx.textAlign='center';
+  });
+  /* glyph collection grid */
+  ctx.fillStyle=PAL.goldHi; ctx.font='bold 17px Georgia,serif';
+  ctx.fillText('Glyph collection — '+st.glyphs.length+' of 6 blessings earned',640,520);
+  GLYPHS.forEach((g,i)=>{
+    const gx=640+(i-2.5)*128, owned=st.glyphs.includes(g.id);
+    disc(gx,560,28,owned?'rgba(0,0,0,.4)':'rgba(0,0,0,.18)');
+    ring(gx,560,28,2.6,owned?g.col:'rgba(200,170,140,.35)');
+    ctx.globalAlpha=owned?1:0.32;
+    drawGlyphIcon(g.icon,gx,560,18,owned?g.col:'#c8aa8c');
+    ctx.globalAlpha=1;
+    ctx.fillStyle=owned?PAL.cream:'rgba(232,176,106,.55)';
+    ctx.font='11.5px Georgia,serif';
+    ctx.fillText(g.name,gx,600);
+  });
+  /* eclipse continue button inside the panel, clear of the turquoise band */
+  ctx.fillStyle=PAL.turq; rr(455,614,370,38,19); ctx.fill();
+  ctx.strokeStyle=PAL.goldHi; ctx.lineWidth=2.2; rr(455,614,370,38,19); ctx.stroke();
+  ctx.fillStyle=PAL.plumDeep; ctx.font='bold 17px Georgia,serif';
+  ctx.fillText('☾  Continue into Eclipse mode  [E]',640,634);
+  clickZones.push({x:455,y:614,w:370,h:38,fn:()=>startEclipse()});
+}
+function drawPauseHelp(){
+  if(G.help){
+    panel(330,120,620,470);
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillStyle=PAL.cream; ctx.font='bold 30px Georgia,serif';
+    ctx.fillText('How to cross the courts',640,168);
+    ctx.textAlign='left'; ctx.font='16px Georgia,serif'; ctx.fillStyle=PAL.sandHi;
+    const lines=[
+      'Move — WASD / arrow keys, or click a tile and Inti pathfinds',
+      '         along the dotted turquoise route.',
+      'Shards — gather every sun shard in a court to wake its',
+      '         great sun gate (the EXIT disc), then step onto it.',
+      'Sun switches — tread a numbered gold disc to rotate its',
+      '         numbered stone gates open or shut.',
+      'Brass keys — carry one into a locked gate to open it.',
+      'Guardians — statues patrol; a touch shoves you, steals',
+      '         8 seconds and fills the eclipse meter.',
+      'Eclipse — if it fills, the court restarts; glyphs are kept.',
+      '         There is no game over, only another dawn.',
+      'Map — M opens the stone tablet; ink shows where you walked.',
+    ];
+    lines.forEach((l,i)=>ctx.fillText(l,382,212+i*27));
+    ctx.textAlign='center'; ctx.fillStyle=PAL.goldHi; ctx.font='bold 15px Georgia,serif';
+    ctx.fillText('Press H or click Help to close',640,556);
+  } else if(G.paused){
+    panel(440,220,400,260);
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    sunDisc(640,286,30,0,PAL.goldHi,PAL.gold);
+    ctx.fillStyle=PAL.cream; ctx.font='bold 34px Georgia,serif';
+    ctx.fillText('Paused',640,348);
+    ctx.fillStyle=PAL.sandHi; ctx.font='15.5px Georgia,serif';
+    ctx.fillText('The sun waits. Press P to resume,',640,392);
+    ctx.fillText('M for the tablet map, H for help.',640,418);
+  }
+}
+
+/* ---------- render ---------- */
+function render(){
+  ctx.save();
+  if(G.shake>0)ctx.translate((Math.random()-0.5)*G.shake*7,(Math.random()-0.5)*G.shake*7);
+  drawBackground();
+  drawCourt();
+  const ents=G.guardians.map(g=>({y:g.y,fn:()=>drawGuardian(g)}));
+  ents.push({y:G.player.y,fn:drawInti});
+  ents.sort((a,b)=>a.y-b.y).forEach(e=>e.fn());
+  drawParticles();
+  ctx.restore();
+  drawHUD();
+  if(G.screen==='title')drawTitle();
+  else if(G.screen==='glyphs')drawGlyphs();
+  else if(G.screen==='win')drawLedger();
+  else if(G.mapOpen)drawMap();
+  else drawPauseHelp();
+  if(G.screen==='play'&&G.mapOpen){/* map drawn above */}
+}
+
+/* ---------- deterministic screenshot staging ---------- */
+function stageExplore(frac){
+  /* ink a believable explored region: BFS order from entrance */
+  const dist=bfsDist(G.grid,G.gw,G.gh,1,1,(x,y)=>passable(x,y,{withKey:true}));
+  const cells=[...dist.entries()].sort((a,b)=>a[1]-b[1]);
+  const n=Math.floor(cells.length*frac);
+  for(let i=0;i<n;i++){
+    const [x,y]=cells[i][0].split(',').map(Number);
+    revealAround(x,y);
+  }
+  return cells;
+}
+function stageShot(mode){
+  G.animT=12.34;
+  if(mode==='cover'){
+    G.glyphs=['sandals','sight','magnet'];
+    G.courtIdx=3; G.shardsBefore=18; buildCourt(3);
+    const cells=stageExplore(0.82);
+    G.courtShardsGot=5; /* 23 / 27 total */
+    G.shards.forEach((s,i)=>{ s.got=i<5; });
+    G.keysHeld=1; G.time=462; G.totalSteps=486; G.eclipse=38; G.hits=2;
+    /* put Inti mid-court on a corridor, a guardian close by */
+    const mid=cells[Math.floor(cells.length*0.55)][0].split(',').map(Number);
+    G.player.x=mid[0]+0.5; G.player.y=mid[1]+0.5; G.player.face=1; G.player.walk=2.2;
+    revealAround(mid[0],mid[1]);
+    const near=cells[Math.floor(cells.length*0.60)][0].split(',').map(Number);
+    if(G.guardians[0]){ G.guardians[0].x=near[0]+0.5; G.guardians[0].y=near[1]+0.5;
+      G.guardians[0].face=-1; }
+    /* one rotating gate shown shut, its switch in view */
+    const first=[...G.gates.values()][0];
+    if(first){ first.open=false; first.rotFrom=Math.PI/2; first.rotT=1; }
+    G.floaters.push({x:G.player.x-1.6,y:G.player.y-0.85,text:'+1 SHARD',col:PAL.goldHi,t:0.12});
+    for(let i=0;i<16;i++){ const a=i/16*TAU, d=0.55+(i%3)*0.22;
+      G.particles.push({x:G.player.x+Math.cos(a)*d,y:G.player.y-0.3+Math.sin(a)*d*0.8,
+        vx:0,vy:0,life:1,t:0.25,col:i%3?PAL.goldHi:PAL.turqHi,r:2.4+(i%4)}); }
+    G.screen='play';
+    toast('Sun shard 5 of 9 — tread switch 1 to rotate the gates');
+  } else if(mode==='map'){
+    G.glyphs=['sandals','sight'];
+    G.courtIdx=2; G.shardsBefore=11; buildCourt(2);
+    const cells=stageExplore(0.74);
+    G.courtShardsGot=4; G.shards.forEach((s,i)=>{ s.got=i<4; });
+    G.keysHeld=1; G.time=318; G.totalSteps=342; G.eclipse=27;
+    const mid=cells[Math.floor(cells.length*0.62)][0].split(',').map(Number);
+    G.player.x=mid[0]+0.5; G.player.y=mid[1]+0.5; revealAround(mid[0],mid[1]);
+    const trailPath=bfsPath(G.grid,G.gw,G.gh,1,1,mid[0],mid[1],
+      (x,y)=>passable(x,y,{withKey:true}));
+    G.trail=[[1,1]].concat(trailPath||[]);
+    G.trail.forEach(([x,y])=>revealAround(x,y));
+    G.screen='play'; G.mapOpen=true;
+  } else if(mode==='glyphs'){
+    G.glyphs=['sandals','sight'];
+    G.courtIdx=1; G.shardsBefore=11; buildCourt(2);
+    stageExplore(0.5);
+    G.courtShardsGot=6; G.time=318; G.totalSteps=342; G.eclipse=12;
+    G.glyphChoices=[glyphById('magnet'),glyphById('dawn'),glyphById('skin')];
+    G.hoverCard=0;
+    G.screen='glyphs';
+  } else if(mode==='ledger'){
+    G.glyphs=['sandals','sight','magnet'];
+    G.courtIdx=3; G.shardsBefore=18; buildCourt(3);
+    stageExplore(0.9);
+    G.courtShardsGot=9; G.shards.forEach(s=>{s.got=true;});
+    G.time=754; G.totalSteps=913; G.eclipse=22; G.hits=3; G.courtsCleared=4;
+    G.winStats={time:754,steps:913,shards:27,hits:3,
+      glyphs:['sandals','sight','magnet']};
+    G.screen='win';
+  }
+}
+
+/* ---------- boot ---------- */
+buildCourt(0);
+if(shotMode)stageShot(shotMode);
+let lastTs=performance.now();
+function frame(ts){
+  const dt=Math.min(0.05,(ts-lastTs)/1000); lastTs=ts;
+  if(!shotMode)update(dt);
+  else { G.animT=12.34; }
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+/* small handle for automated playtests */
+window.__sunstone={G,newRun,buildCourt,courtDef,totalShards,passable};
+</script>
+</body>
+</html>
